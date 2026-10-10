@@ -1,0 +1,61 @@
+name: Build
+
+on:
+    push:
+        branches: [main]
+        tags: ['v*']
+    pull_request:
+
+jobs:
+    build:
+        runs-on: windows-latest
+        env:
+            EVS_USERNAME: ${{ secrets.EVS_USERNAME }}
+            EVS_PASSWORD: ${{ secrets.EVS_PASSWORD }}
+            # without castlabs EVS credentials the build is unsigned for Widevine, not failed
+            STRICT_VMP_SIGNING: ${{ secrets.EVS_USERNAME != '' }}
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - uses: actions/setup-python@v5
+              if: env.EVS_USERNAME != ''
+              with:
+                  python-version: '3.11'
+
+            - name: Authenticate castlabs EVS
+              if: env.EVS_USERNAME != ''
+              run: |
+                  python -m pip install castlabs_evs
+                  python scripts/evs-auth.py
+
+            - run: npm ci
+            - run: npm test
+            - run: npx prettier --check .
+            - run: npm run lint
+
+            - name: Build installer
+              run: npm run build-win
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: soundcloud-client-windows
+                  path: |
+                      build/*.exe
+                      build/latest.yml
+
+            - name: Publish release
+              if: startsWith(github.ref, 'refs/tags/v')
+              uses: softprops/action-gh-release@v2
+              with:
+                  files: |
+                      build/*.exe
+                      build/*.blockmap
+                      build/latest.yml
