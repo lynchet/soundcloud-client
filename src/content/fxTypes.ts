@@ -5,6 +5,8 @@ export interface FxState {
     speed: number;
     /** true = tape style (pitch drops with speed, the "slowed" sound) */
     pitchFollowsSpeed: boolean;
+    /** Extra key shift in semitones, ±12, independent of speed */
+    pitch: number;
     /** Reverb wet amount, 0 – 1 */
     reverbMix: number;
     /** Reverb tail length in seconds, 0.4 – 8 */
@@ -13,17 +15,21 @@ export interface FxState {
     reverbPreDelay: number;
     /** Reverb tone, 0 (dark) – 1 (bright) */
     reverbTone: number;
-    /** Low shelf gain in dB, ±15 */
+    /** Band gains are in dB, ±24 */
     bass: number;
-    /** High shelf gain in dB, ±15 */
-    treble: number;
+    bassFreq: number;
     low: number;
     lowFreq: number;
+    lowQ: number;
     mid: number;
     midFreq: number;
+    midQ: number;
     high: number;
     highFreq: number;
-    /** Output trim in dB, -12 – +6 */
+    highQ: number;
+    treble: number;
+    trebleFreq: number;
+    /** Output trim in dB, ±12 */
     outputGain: number;
 }
 
@@ -38,36 +44,51 @@ export const FX_DEFAULTS: FxState = {
     enabled: true,
     speed: 1,
     pitchFollowsSpeed: true,
+    pitch: 0,
     reverbMix: 0,
     reverbDecay: 2.8,
     reverbPreDelay: 20,
     reverbTone: 0.45,
     bass: 0,
-    treble: 0,
+    bassFreq: 90,
     low: 0,
     lowFreq: 250,
+    lowQ: 0.9,
     mid: 0,
     midFreq: 1000,
+    midQ: 0.8,
     high: 0,
     highFreq: 4000,
+    highQ: 0.9,
+    treble: 0,
+    trebleFreq: 9000,
     outputGain: 0,
 };
 
-const RANGES: Record<keyof Omit<FxState, 'enabled' | 'pitchFollowsSpeed'>, [number, number]> = {
+const GAIN: [number, number] = [-24, 24];
+const Q: [number, number] = [0.3, 8];
+
+export const FX_RANGES: Record<keyof Omit<FxState, 'enabled' | 'pitchFollowsSpeed'>, [number, number]> = {
     speed: [0.5, 1.5],
+    pitch: [-12, 12],
     reverbMix: [0, 1],
     reverbDecay: [0.4, 8],
     reverbPreDelay: [0, 120],
     reverbTone: [0, 1],
-    bass: [-15, 15],
-    treble: [-15, 15],
-    low: [-15, 15],
-    lowFreq: [60, 600],
-    mid: [-15, 15],
-    midFreq: [400, 4000],
-    high: [-15, 15],
-    highFreq: [2000, 12000],
-    outputGain: [-12, 6],
+    bass: GAIN,
+    bassFreq: [30, 250],
+    low: GAIN,
+    lowFreq: [30, 800],
+    lowQ: Q,
+    mid: GAIN,
+    midFreq: [300, 5000],
+    midQ: Q,
+    high: GAIN,
+    highFreq: [1500, 14000],
+    highQ: Q,
+    treble: GAIN,
+    trebleFreq: [3000, 16000],
+    outputGain: [-12, 12],
 };
 
 export function sanitizeFxState(input: unknown, base: FxState = FX_DEFAULTS): FxState {
@@ -76,10 +97,10 @@ export function sanitizeFxState(input: unknown, base: FxState = FX_DEFAULTS): Fx
     const src = input as Record<string, unknown>;
     if (typeof src.enabled === 'boolean') out.enabled = src.enabled;
     if (typeof src.pitchFollowsSpeed === 'boolean') out.pitchFollowsSpeed = src.pitchFollowsSpeed;
-    for (const key of Object.keys(RANGES) as (keyof typeof RANGES)[]) {
+    for (const key of Object.keys(FX_RANGES) as (keyof typeof FX_RANGES)[]) {
         const value = Number(src[key]);
         if (src[key] === undefined || !isFinite(value)) continue;
-        const [min, max] = RANGES[key];
+        const [min, max] = FX_RANGES[key];
         out[key] = Math.min(max, Math.max(min, value));
     }
     return out;
@@ -91,9 +112,19 @@ export interface FxPreset {
     values: Partial<FxState>;
 }
 
+// every preset starts from here, so band positions reset along with the gains
 const FLAT: Partial<FxState> = {
     speed: 1,
     pitchFollowsSpeed: true,
+    pitch: 0,
+    bassFreq: 90,
+    lowFreq: 250,
+    lowQ: 0.9,
+    midFreq: 1000,
+    midQ: 0.8,
+    highFreq: 4000,
+    highQ: 0.9,
+    trebleFreq: 9000,
     reverbMix: 0,
     bass: 0,
     treble: 0,
@@ -128,7 +159,7 @@ export const FX_PRESETS: FxPreset[] = [
     {
         id: 'bass-boost',
         name: 'Bass Boost',
-        values: { ...FLAT, bass: 9, low: 3, lowFreq: 120, mid: -1.5, outputGain: -4 },
+        values: { ...FLAT, bass: 12, bassFreq: 85, low: 4, lowFreq: 55, lowQ: 1.2, mid: -2, midFreq: 900 },
     },
     {
         id: 'vocal',
@@ -149,6 +180,11 @@ export const FX_PRESETS: FxPreset[] = [
             high: -4,
             highFreq: 3500,
         },
+    },
+    {
+        id: 'pitched-down',
+        name: 'Pitched Down',
+        values: { ...FLAT, pitch: -4, bass: 3, reverbMix: 0.15, reverbDecay: 2.2 },
     },
     {
         id: 'hall',

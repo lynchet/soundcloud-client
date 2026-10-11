@@ -64,6 +64,7 @@ const store = new Store({
         statusDisplayType: 1,
         theme: 'dark',
         minimizeToTray: false,
+        closeAction: 'ask',
         trackParserEnabled: true,
         autoUpdaterEnabled: true,
         hidePromotions: true,
@@ -291,12 +292,17 @@ function effectsLabel(): string | null {
     if (!s.enabled) return null;
     const preset = fxService.matchPreset();
     const presetName = preset && preset !== 'flat' ? fxService.getPresets().find((p) => p.id === preset)?.name : null;
-    const speed = Math.abs(s.speed - 1) > 0.001 ? `${s.speed.toFixed(2)}\u00d7` : null;
-    if (presetName) return speed ? `${presetName} \u00b7 ${speed}` : presetName;
-    const touched = s.reverbMix >= 0.005 || [s.bass, s.treble, s.low, s.mid, s.high].some((g) => Math.abs(g) >= 0.05);
-    if (speed && s.reverbMix >= 0.005) return `${speed} with reverb`;
-    if (speed) return `Playing at ${speed}`;
-    return touched ? 'Custom EQ' : null;
+    const speed = Math.abs(s.speed - 1) > 0.001 ? `${s.speed.toFixed(2)}×` : null;
+    const pitch =
+        Math.abs(s.pitch) >= 0.01
+            ? `${s.pitch > 0 ? '+' : '−'}${Math.abs(s.pitch).toFixed(Math.abs(s.pitch) % 1 ? 1 : 0)} st`
+            : null;
+    if (presetName) return [presetName, speed].filter(Boolean).join(' · ');
+    const parts = [speed, pitch];
+    if (s.reverbMix >= 0.005) parts.push('reverb');
+    else if ([s.bass, s.treble, s.low, s.mid, s.high].some((g) => Math.abs(g) >= 0.05)) parts.push('custom EQ');
+    const label = parts.filter(Boolean).join(' · ');
+    return label ? label.charAt(0).toUpperCase() + label.slice(1) : null;
 }
 
 // ---------------------------------------------------------------- updater / tray
@@ -352,6 +358,12 @@ function setupTray(): void {
         ]),
     );
     tray.on('click', showWindow);
+}
+
+/** The tray exists whenever closing or minimizing can hide the window into it. */
+function syncTray(): void {
+    if (store.get('minimizeToTray') || store.get('closeAction') === 'tray') setupTray();
+    else destroyTray();
 }
 
 function destroyTray(): void {
@@ -422,6 +434,7 @@ type SettingType = 'boolean' | 'string' | 'number';
 const SETTINGS_SCHEMA: Record<string, SettingType> = {
     theme: 'string',
     minimizeToTray: 'boolean',
+    closeAction: 'string',
     autoUpdaterEnabled: 'boolean',
     uiScale: 'number',
     startPage: 'string',
@@ -474,6 +487,7 @@ async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; r
     if (!type || typeof value !== type) return { ok: false };
     if (typeof value === 'string' && value.length > 2048) return { ok: false };
     if (typeof value === 'number' && !isFinite(value)) return { ok: false };
+    if (key === 'closeAction' && !['ask', 'tray', 'quit'].includes(value as string)) return { ok: false };
 
     if (key === 'proxyUser' || key === 'proxyPassword') {
         const proxyData = { ...store.get('proxyData', { user: '', password: '' }) };
@@ -500,8 +514,8 @@ async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; r
             pluginService?.notifyThemeChange(isDarkTheme);
             break;
         case 'minimizeToTray':
-            if (value) setupTray();
-            else destroyTray();
+        case 'closeAction':
+            syncTray();
             break;
         case 'autoUpdaterEnabled':
             if (value) setupUpdater();
@@ -672,6 +686,22 @@ function registerShellIpc(): void {
         shortcuts: shortcutService.getShortcuts(),
     }));
     onShell('app:restart', relaunch);
+    handleShell('app:close-choice', (choice: { action?: string; remember?: boolean }) => {
+        const action = choice?.action === 'tray' ? 'tray' : choice?.action === 'quit' ? 'quit' : null;
+        if (!action) return false;
+        if (choice.remember) {
+            store.set('closeAction', action);
+            sendToShell('settings:changed', { key: 'closeAction', value: action });
+        }
+        if (action === 'tray') {
+            setupTray();
+            mainWindow?.hide();
+        } else {
+            isQuitting = true;
+            app.quit();
+        }
+        return true;
+    });
     handleShell('app:open-external', async (url: string) => {
         try {
             const parsed = new URL(String(url));
@@ -839,10 +869,22 @@ async function createWindow(): Promise<void> {
     mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
     mainWindow.on('close', (event) => {
-        if (store.get('minimizeToTray') && !isQuitting) {
-            event.preventDefault();
+        if (isQuitting) return;
+        const action = store.get('closeAction', 'ask');
+        if (action === 'quit') return;
+        event.preventDefault();
+        if (action === 'tray') {
+            setupTray();
             mainWindow?.hide();
+        } else {
+            // first close: ask, and the shell can remember the answer
+            showWindow();
+            sendToShell('ui:close-prompt');
         }
+    });
+    // never block a Windows logoff/shutdown with the close prompt
+    mainWindow.on('session-end', () => {
+        isQuitting = true;
     });
     mainWindow.on('minimize', () => {
         if (store.get('minimizeToTray')) mainWindow?.hide();
@@ -870,7 +912,7 @@ async function createWindow(): Promise<void> {
             backgroundThrottling: false,
         },
     });
-    contentView.setBorderRadius(12);
+    contentView.setBorderRadius(18);
     contentView.setVisible(false);
     contentView.setBackgroundColor(isDarkTheme ? '#0c0c0d' : '#ffffff');
     mainWindow.contentView.addChildView(contentView);
@@ -1000,7 +1042,7 @@ async function init(): Promise<void> {
 
     await createWindow();
 
-    if (store.get('minimizeToTray')) setupTray();
+    syncTray();
     setupUpdater();
     startAccountPoller();
 }

@@ -46,7 +46,102 @@ export function fxEngine(initialState: FxState): void {
     function isNeutral(s: FxState): boolean {
         if (!s.enabled) return true;
         const eq = [s.bass, s.treble, s.low, s.mid, s.high, s.outputGain];
-        return s.reverbMix < 0.005 && eq.every((g) => Math.abs(g) < 0.05);
+        return s.reverbMix < 0.005 && Math.abs(s.pitch) < 0.01 && eq.every((g) => Math.abs(g) < 0.05);
+    }
+
+    // ---------- pitch shifter ----------
+    // Shifts the key without touching speed. Two read heads sweep through a short delay
+    // line at the pitch ratio and crossfade with complementary sin^2 windows, so their
+    // gains always sum to 1. At ratio 1 it fades back to the untouched input, which
+    // also hides the shifter's ~25 ms latency when it isn't in use.
+    const PITCH_WORKLET = `
+        class ScrpcPitch extends AudioWorkletProcessor {
+            static get parameterDescriptors() {
+                return [{ name: 'ratio', defaultValue: 1, minValue: 0.25, maxValue: 4, automationRate: 'k-rate' }];
+            }
+            constructor() {
+                super();
+                this.mask = 16383;
+                this.bufs = [new Float32Array(16384), new Float32Array(16384)];
+                this.w = 0;
+                this.phase = 0;
+                this.mix = 0;
+                this.win = Math.round(sampleRate * 0.045);
+                this.minD = 48;
+            }
+            read(b, pos) {
+                const i = Math.floor(pos);
+                const f = pos - i;
+                const a = b[i & this.mask];
+                return a + (b[(i + 1) & this.mask] - a) * f;
+            }
+            process(inputs, outputs, params) {
+                const input = inputs[0];
+                const output = outputs[0];
+                const ratio = params.ratio[0];
+                const target = Math.abs(ratio - 1) < 1e-4 ? 0 : 1;
+                const n = output[0].length;
+                const W = this.win;
+                const step = (1 - ratio) / W;
+                for (let i = 0; i < n; i++) {
+                    this.mix += (target - this.mix) * 0.002;
+                    let p0 = this.phase + step;
+                    p0 -= Math.floor(p0);
+                    this.phase = p0;
+                    const p1 = p0 < 0.5 ? p0 + 0.5 : p0 - 0.5;
+                    const s0 = Math.sin(Math.PI * p0);
+                    const g0 = s0 * s0;
+                    const d0 = this.minD + p0 * W;
+                    const d1 = this.minD + p1 * W;
+                    for (let c = 0; c < output.length; c++) {
+                        const src = input[c] || input[0];
+                        const x = src ? src[i] : 0;
+                        const b = this.bufs[c] || (this.bufs[c] = new Float32Array(16384));
+                        b[this.w] = x;
+                        if (this.mix < 1e-4) {
+                            output[c][i] = x;
+                            continue;
+                        }
+                        const shifted = this.read(b, this.w - d0) * g0 + this.read(b, this.w - d1) * (1 - g0);
+                        output[c][i] = x + (shifted - x) * this.mix;
+                    }
+                    this.w = (this.w + 1) & this.mask;
+                }
+                return true;
+            }
+        }
+        registerProcessor('scrpc-pitch', ScrpcPitch);
+    `;
+    const workletUrl = URL.createObjectURL(new Blob([PITCH_WORKLET], { type: 'text/javascript' }));
+    const workletReady = new WeakMap<any, Promise<boolean>>();
+
+    function loadPitchWorklet(ctx: any): Promise<boolean> {
+        let ready = workletReady.get(ctx);
+        if (!ready) {
+            ready = ctx.audioWorklet
+                ? ctx.audioWorklet.addModule(workletUrl).then(
+                      () => true,
+                      (error: unknown) => {
+                          console.warn('[scrpc-fx] pitch shifter unavailable', error);
+                          return false;
+                      },
+                  )
+                : Promise.resolve(false);
+            workletReady.set(ctx, ready as Promise<boolean>);
+        }
+        return ready as Promise<boolean>;
+    }
+
+    function pitchRatio(s: FxState): number {
+        return s.enabled ? Math.pow(2, s.pitch / 12) : 1;
+    }
+
+    // Boosting into the limiter just gets flattened back down, which is why big bass boosts
+    // sounded weak. Pull the level down before the EQ by part of the largest boost so the
+    // boost survives; the limiter is only there for peaks now.
+    function headroomDb(s: FxState): number {
+        const maxBoost = Math.max(0, s.bass, s.low, s.mid, s.high, s.treble);
+        return -maxBoost * 0.6;
     }
 
     function desiredRate(): number {
@@ -174,11 +269,15 @@ export function fxEngine(initialState: FxState): void {
             source: null,
             input: gain(1),
             direct: gain(1),
-            bass: make('lowshelf', 90),
-            low: make('peaking', state.lowFreq, 0.9),
-            mid: make('peaking', state.midFreq, 0.8),
-            high: make('peaking', state.highFreq, 0.9),
-            treble: make('highshelf', 9000),
+            pitchIn: gain(1),
+            pitchOut: gain(1),
+            pitchNode: null,
+            preamp: gain(1),
+            bass: make('lowshelf', state.bassFreq),
+            low: make('peaking', state.lowFreq, state.lowQ),
+            mid: make('peaking', state.midFreq, state.midQ),
+            high: make('peaking', state.highFreq, state.highQ),
+            treble: make('highshelf', state.trebleFreq),
             dry: gain(1),
             send: gain(1),
             convs: [ctx.createConvolver(), ctx.createConvolver()],
@@ -197,17 +296,20 @@ export function fxEngine(initialState: FxState): void {
         };
 
         c.limiter.threshold.value = -1;
-        c.limiter.knee.value = 0;
+        c.limiter.knee.value = 2;
         c.limiter.ratio.value = 20;
         c.limiter.attack.value = 0.002;
-        c.limiter.release.value = 0.2;
+        c.limiter.release.value = 0.12;
         c.analyser.fftSize = 2048;
         c.analyser.smoothingTimeConstant = 0.78;
 
         const link = (a: any, b: any) => nodeConnect.call(a, b);
         link(c.input, c.direct);
         link(c.direct, c.output);
-        link(c.input, c.bass);
+        link(c.input, c.pitchIn);
+        link(c.pitchIn, c.pitchOut);
+        link(c.pitchOut, c.preamp);
+        link(c.preamp, c.bass);
         link(c.bass, c.low);
         link(c.low, c.mid);
         link(c.mid, c.high);
@@ -224,6 +326,28 @@ export function fxEngine(initialState: FxState): void {
         link(c.processed, c.output);
         link(c.output, c.analyser);
 
+        // the worklet loads asynchronously; splice it in once it's there
+        loadPitchWorklet(ctx).then((ok) => {
+            if (!ok || c.pitchNode) return;
+            try {
+                const node = new AudioWorkletNode(ctx, 'scrpc-pitch', {
+                    numberOfInputs: 1,
+                    numberOfOutputs: 1,
+                    outputChannelCount: [2],
+                    channelCount: 2,
+                    channelCountMode: 'explicit',
+                });
+                node.parameters.get('ratio')!.value = pitchRatio(state);
+                nodeDisconnect.call(c.pitchIn, c.pitchOut);
+                nodeConnect.call(c.pitchIn, node);
+                nodeConnect.call(node, c.pitchOut);
+                c.pitchNode = node;
+                reportStatus();
+            } catch (error) {
+                console.warn('[scrpc-fx] could not create pitch shifter', error);
+            }
+        });
+
         applyChain(c);
         return c;
     }
@@ -236,14 +360,22 @@ export function fxEngine(initialState: FxState): void {
         ramp(c.direct.gain, neutral ? 1 : 0, ctx, 0.02);
         ramp(c.processed.gain, neutral ? 0 : dbToGain(s.outputGain), ctx, 0.02);
 
+        ramp(c.preamp.gain, dbToGain(headroomDb(s)), ctx);
+        if (c.pitchNode) c.pitchNode.parameters.get('ratio').setValueAtTime(pitchRatio(s), ctx.currentTime);
+
         ramp(c.bass.gain, s.bass, ctx);
-        ramp(c.treble.gain, s.treble, ctx);
+        ramp(c.bass.frequency, s.bassFreq, ctx, 0.05);
         ramp(c.low.gain, s.low, ctx);
         ramp(c.low.frequency, s.lowFreq, ctx, 0.05);
+        ramp(c.low.Q, s.lowQ, ctx, 0.05);
         ramp(c.mid.gain, s.mid, ctx);
         ramp(c.mid.frequency, s.midFreq, ctx, 0.05);
+        ramp(c.mid.Q, s.midQ, ctx, 0.05);
         ramp(c.high.gain, s.high, ctx);
         ramp(c.high.frequency, s.highFreq, ctx, 0.05);
+        ramp(c.high.Q, s.highQ, ctx, 0.05);
+        ramp(c.treble.gain, s.treble, ctx);
+        ramp(c.treble.frequency, s.trebleFreq, ctx, 0.05);
 
         const wantVerb = !neutral && s.reverbMix >= 0.005;
         ramp(c.dry.gain, wantVerb ? Math.cos(s.reverbMix * Math.PI * 0.5) : 1, ctx);
@@ -287,6 +419,7 @@ export function fxEngine(initialState: FxState): void {
             return this.createGain();
         }
 
+        loadPitchWorklet(this);
         const source = origCreateSource.call(this, el);
         const chain = createChain(this, el, 'soundcloud');
         chain.source = source;

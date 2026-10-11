@@ -240,34 +240,26 @@
                 <button class="nav-item" data-path="/you/history" data-match="^/you/history" title="History">
                     <svg><use href="#i-history" /></svg><span>History</span>
                 </button>
-
-                <div class="nav-sep"></div>
-
-                <button class="nav-item" id="nav-fx" title="Effects (Ctrl+E)">
-                    <svg><use href="#i-fx" /></svg><span>Effects</span>
-                    <span class="nav-badge" id="fx-badge" hidden></span>
-                </button>
-                <button class="nav-item" id="nav-settings" title="Settings (F1)">
-                    <svg><use href="#i-settings" /></svg><span>Settings</span>
-                </button>
             </nav>
 
             <div class="now-playing" id="now-playing" data-empty="true">
-                <button class="np-art" id="np-art" title="Go to track">
-                    <img id="np-img" alt="" />
-                    <div class="np-art-empty">
-                        <svg><use href="#i-wave" /></svg>
+                <div class="np-row">
+                    <button class="np-art" id="np-art" title="Go to track">
+                        <img id="np-img" alt="" />
+                        <div class="np-art-empty">
+                            <svg><use href="#i-wave" /></svg>
+                        </div>
+                    </button>
+                    <div class="np-meta">
+                        <div class="np-title" id="np-title">Not playing</div>
+                        <div class="np-artist" id="np-artist"></div>
                     </div>
-                </button>
-                <div class="np-meta">
-                    <div class="np-title" id="np-title">Not playing</div>
-                    <div class="np-artist" id="np-artist"></div>
-                </div>
-                <div class="np-progress"><div class="np-progress-fill" id="np-progress"></div></div>
-                <div class="np-controls">
                     <button class="icon-btn sm" id="np-like" title="Like">
                         <svg><use href="#i-heart" /></svg>
                     </button>
+                </div>
+                <div class="np-progress"><div class="np-progress-fill" id="np-progress"></div></div>
+                <div class="np-controls">
                     <button class="icon-btn" id="np-prev" title="Previous">
                         <svg><use href="#i-prev" /></svg>
                     </button>
@@ -277,15 +269,21 @@
                     <button class="icon-btn" id="np-next" title="Next">
                         <svg><use href="#i-next" /></svg>
                     </button>
-                    <button class="icon-btn sm" id="np-fx" title="Effects">
-                        <svg><use href="#i-fx" /></svg>
-                    </button>
                 </div>
             </div>
 
-            <button class="collapse-btn" id="collapse-btn" title="Collapse sidebar">
-                <svg><use href="#i-panel" /></svg>
-            </button>
+            <div class="side-tools">
+                <button class="tool-btn" id="nav-fx" title="Effects (Ctrl+E)">
+                    <svg><use href="#i-fx" /></svg><span class="tool-label">Effects</span>
+                    <span class="nav-badge" id="fx-badge" hidden></span>
+                </button>
+                <button class="tool-btn icon" id="nav-settings" title="Settings (F1)">
+                    <svg><use href="#i-settings" /></svg>
+                </button>
+                <button class="tool-btn icon" id="collapse-btn" title="Collapse sidebar">
+                    <svg><use href="#i-panel" /></svg>
+                </button>
+            </div>
         </aside>
 
         <main class="stage" id="stage">
@@ -359,6 +357,27 @@
                         </span>
                         <span class="switch"><input type="checkbox" id="fx-pitch" /><span></span></span>
                     </label>
+                </section>
+
+                <section class="fx-section">
+                    <header>
+                        <h3>Pitch</h3>
+                        <output class="fx-big" id="fx-pitch-out">0 st</output>
+                    </header>
+                    <input
+                        type="range"
+                        class="slider"
+                        id="fx-pitch-amount"
+                        min="-12"
+                        max="12"
+                        step="0.5"
+                        title="Semitones. Double-click to reset"
+                    />
+                    <div class="fx-quick" id="fx-pitch-quick">
+                        <button data-v="-5">−5</button><button data-v="-3">−3</button><button data-v="-2">−2</button
+                        ><button data-v="0">0</button><button data-v="2">+2</button><button data-v="3">+3</button>
+                    </div>
+                    <p class="fx-note">Changes the key without changing speed.</p>
                 </section>
 
                 <section class="fx-section">

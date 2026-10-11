@@ -11,6 +11,8 @@ scrobbling and a lot more.
 
 </div>
 
+![SoundCloud Client home page](docs/screenshots/home.webp)
+
 ## Features
 
 **A real app window.** Native Windows caption buttons with snap layouts, a sidebar for Home, Feed, Library, Likes and
@@ -18,6 +20,8 @@ History, search in the title bar, a now-playing card with controls, and a full s
 interrupts playback.
 
 **Discord Rich Presence**
+
+![Discord settings with a live preview of the activity card](docs/screenshots/discord.webp)
 
 - Shows the track, artist, artwork and a live progress bar
 - Title and artist link to the track and the uploader on SoundCloud
@@ -29,17 +33,22 @@ interrupts playback.
 
 **Effects** (`Ctrl+E`)
 
+![Effects panel running the Slowed + Reverb preset](docs/screenshots/effects.webp)
+
 - Speed from 0.5× to 1.5×, with pitch following speed for the slowed sound, or locked to the original key
+- Pitch shift of ±12 semitones on its own, without changing speed
 - Reverb with mix, size, pre-delay and tone
-- 5-band EQ: bass and treble shelves plus low, mid and high bands with movable frequencies. Drag the points on the graph
-  or scroll a band's frequency label
-- Output volume with a limiter so boosts don't clip
-- Presets: Slowed + Reverb, Nightcore, Bass Boost, Vocal, Lo-fi, Concert Hall
+- 5-band EQ with ±24 dB per band: bass and treble shelves plus low, mid and high bands. Every band's frequency moves,
+  and low/mid/high have an adjustable width (Q). Drag the points on the graph, scroll over a point to change its width,
+  or scroll the frequency and Q values under each fader
+- Automatic headroom before the EQ so big boosts stay punchy instead of getting squashed by the limiter
+- Output volume ±12 dB with a limiter so boosts don't clip
+- Presets: Slowed + Reverb, Nightcore, Bass Boost, Vocal, Lo-fi, Pitched Down, Concert Hall
 - Live spectrum analyser
 - Remembered between sessions
 
-Speed works on every track, Go+ included. Reverb and EQ work on standard streams; the panel tells you when a protected
-track can only be slowed.
+Speed works on every track, Go+ included. Pitch, reverb and EQ work on standard streams; the panel tells you when a
+protected track can only be slowed.
 
 **Everything else**
 
@@ -51,7 +60,9 @@ track can only be slowed.
 - Multiple SoundCloud accounts with separate logins
 - Custom CSS themes and JavaScript plugins
 - HTTP proxy support
-- Taskbar thumbnail controls (like, previous, play/pause, next) and a tray mode
+- Taskbar thumbnail controls (like, previous, play/pause, next)
+- Tray mode: the first time you close the window it asks whether to keep running in the tray or quit, and can remember
+  the answer
 - Automatic updates
 
 ## Install

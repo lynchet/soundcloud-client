@@ -92,8 +92,7 @@ const viewport = $('#viewport');
 
 const syncBounds = throttleFrame(() => {
     const r = viewport.getBoundingClientRect();
-    // inset by the 1px border so the native view sits inside the frame
-    shell.send('view:bounds', { x: r.left + 1, y: r.top + 1, width: r.width - 2, height: r.height - 2 });
+    shell.send('view:bounds', { x: r.left, y: r.top, width: r.width, height: r.height });
 });
 new ResizeObserver(syncBounds).observe(viewport);
 window.addEventListener('resize', syncBounds);
@@ -156,7 +155,6 @@ $('#search-input').addEventListener('keydown', (e) => {
 $('#discord-chip').addEventListener('click', () => openSettings('discord'));
 $('#fx-chip').addEventListener('click', () => toggleFx());
 $('#nav-fx').addEventListener('click', () => toggleFx());
-$('#np-fx').addEventListener('click', () => toggleFx());
 $('#nav-settings').addEventListener('click', () => (app.settingsOpen ? closeSettings() : openSettings()));
 
 for (const item of $$('.nav-item[data-path]')) {
@@ -292,13 +290,85 @@ shell.on('presence:status', (status) => {
 
 // ------------------------------------------------------------------ audio effects panel
 
+const GAIN_MAX = 24;
+const Q_RANGE = [0.3, 8];
 const FX_BANDS = [
-    { key: 'bass', name: 'Bass', type: 'lowshelf', freq: 90, q: 0.7 },
-    { key: 'low', name: 'Low', type: 'peaking', freqKey: 'lowFreq', q: 0.9, range: [60, 600] },
-    { key: 'mid', name: 'Mid', type: 'peaking', freqKey: 'midFreq', q: 0.8, range: [400, 4000] },
-    { key: 'high', name: 'High', type: 'peaking', freqKey: 'highFreq', q: 0.9, range: [2000, 12000] },
-    { key: 'treble', name: 'Treble', type: 'highshelf', freq: 9000, q: 0.7 },
+    { key: 'bass', name: 'Bass', type: 'lowshelf', freqKey: 'bassFreq', range: [30, 250], freqDefault: 90 },
+    {
+        key: 'low',
+        name: 'Low',
+        type: 'peaking',
+        freqKey: 'lowFreq',
+        qKey: 'lowQ',
+        range: [30, 800],
+        freqDefault: 250,
+        qDefault: 0.9,
+    },
+    {
+        key: 'mid',
+        name: 'Mid',
+        type: 'peaking',
+        freqKey: 'midFreq',
+        qKey: 'midQ',
+        range: [300, 5000],
+        freqDefault: 1000,
+        qDefault: 0.8,
+    },
+    {
+        key: 'high',
+        name: 'High',
+        type: 'peaking',
+        freqKey: 'highFreq',
+        qKey: 'highQ',
+        range: [1500, 14000],
+        freqDefault: 4000,
+        qDefault: 0.9,
+    },
+    {
+        key: 'treble',
+        name: 'Treble',
+        type: 'highshelf',
+        freqKey: 'trebleFreq',
+        range: [3000, 16000],
+        freqDefault: 9000,
+    },
 ];
+
+function fmtSt(v) {
+    if (Math.abs(v) < 0.01) return '0 st';
+    return `${v > 0 ? '+' : '−'}${Math.abs(v).toFixed(Math.abs(v) % 1 ? 1 : 0)} st`;
+}
+
+// A value pill you can scroll, drag vertically, or double-click to reset
+function dragPill(cls, title, { get, set, step, reset }) {
+    const pill = h('div', { class: cls, title });
+    pill.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        set(step(get(), e.deltaY < 0 ? 1 : -1));
+    });
+    pill.addEventListener('dblclick', reset);
+    pill.addEventListener('pointerdown', (e) => {
+        pill.setPointerCapture(e.pointerId);
+        let lastY = e.clientY;
+        let acc = 0;
+        const move = (ev) => {
+            acc += lastY - ev.clientY;
+            lastY = ev.clientY;
+            while (Math.abs(acc) >= 6) {
+                const dir = Math.sign(acc);
+                set(step(get(), dir));
+                acc -= dir * 6;
+            }
+        };
+        const up = () => {
+            pill.removeEventListener('pointermove', move);
+            pill.removeEventListener('pointerup', up);
+        };
+        pill.addEventListener('pointermove', move);
+        pill.addEventListener('pointerup', up);
+    });
+    return pill;
+}
 
 const fxEls = {};
 let fxDragging = false;
@@ -381,6 +451,12 @@ function buildFxPanel() {
         btn.addEventListener('click', () => pushFx({ speed: Number(btn.dataset.v) }));
     }
     $('#fx-pitch').addEventListener('change', (e) => pushFx({ pitchFollowsSpeed: e.target.checked }));
+    const pitch = $('#fx-pitch-amount');
+    pitch.addEventListener('input', () => pushFx({ pitch: Number(pitch.value) }));
+    pitch.addEventListener('dblclick', () => pushFx({ pitch: 0 }));
+    for (const btn of $$('#fx-pitch-quick button')) {
+        btn.addEventListener('click', () => pushFx({ pitch: Number(btn.dataset.v) }));
+    }
     $('#fx-enabled').addEventListener('change', (e) => pushFx({ enabled: e.target.checked }));
 
     // reverb
@@ -427,41 +503,23 @@ function buildFxPanel() {
     $('#fx-eq').replaceChildren(
         ...FX_BANDS.map((band) => {
             const out = h('output');
-            const input = h('input', { type: 'range', class: 'vslider', min: -15, max: 15, step: 0.5 });
+            const input = h('input', { type: 'range', class: 'vslider', min: -GAIN_MAX, max: GAIN_MAX, step: 0.5 });
             input.addEventListener('input', () => pushFx({ [band.key]: Number(input.value) }));
             input.addEventListener('dblclick', () => pushFx({ [band.key]: 0 }));
-            const freq = h('div', { class: band.freqKey ? 'freq' : 'freq fixed' });
-            if (band.freqKey) {
-                freq.title = 'Scroll or drag to change frequency, double-click to reset';
-                freq.addEventListener('wheel', (e) => {
-                    e.preventDefault();
-                    const cur = fx()[band.freqKey];
-                    const factor = Math.pow(2, (e.deltaY < 0 ? 1 : -1) / 12);
-                    pushFx({ [band.freqKey]: Math.round(clamp(cur * factor, band.range[0], band.range[1])) });
-                });
-                freq.addEventListener('dblclick', () =>
-                    pushFx({ [band.freqKey]: { lowFreq: 250, midFreq: 1000, highFreq: 4000 }[band.freqKey] }),
-                );
-                freq.addEventListener('pointerdown', (e) => {
-                    freq.setPointerCapture(e.pointerId);
-                    const startY = e.clientY;
-                    const startF = fx()[band.freqKey];
-                    const move = (ev) => {
-                        const octaves = (startY - ev.clientY) / 60;
-                        pushFx({
-                            [band.freqKey]: Math.round(
-                                clamp(startF * Math.pow(2, octaves), band.range[0], band.range[1]),
-                            ),
-                        });
-                    };
-                    const up = () => {
-                        freq.removeEventListener('pointermove', move);
-                        freq.removeEventListener('pointerup', up);
-                    };
-                    freq.addEventListener('pointermove', move);
-                    freq.addEventListener('pointerup', up);
-                });
-            }
+            const freq = dragPill('pill-val', 'Frequency: scroll or drag, double-click to reset', {
+                get: () => fx()[band.freqKey],
+                set: (v) => pushFx({ [band.freqKey]: v }),
+                step: (v, dir) => Math.round(clamp(v * Math.pow(2, dir / 12), band.range[0], band.range[1])),
+                reset: () => pushFx({ [band.freqKey]: band.freqDefault }),
+            });
+            const q = band.qKey
+                ? dragPill('pill-val', 'Width (Q): scroll or drag, double-click to reset', {
+                      get: () => fx()[band.qKey],
+                      set: (v) => pushFx({ [band.qKey]: v }),
+                      step: (v, dir) => Math.round(clamp(v * Math.pow(1.15, dir), Q_RANGE[0], Q_RANGE[1]) * 100) / 100,
+                      reset: () => pushFx({ [band.qKey]: band.qDefault }),
+                  })
+                : h('div', { class: 'pill-val ghost', text: 'shelf' });
             fxEls[band.key] = {
                 render(s) {
                     input.value = s[band.key];
@@ -469,13 +527,24 @@ function buildFxPanel() {
                     const g = s[band.key];
                     out.textContent = `${g > 0 ? '+' : ''}${g.toFixed(Math.abs(g) % 1 ? 1 : 0)}`;
                     out.classList.toggle('pos', Math.abs(g) >= 0.05);
-                    freq.textContent = `${fmtHz(band.freqKey ? s[band.freqKey] : band.freq)} Hz`;
+                    freq.textContent = fmtHz(s[band.freqKey]);
+                    if (band.qKey) q.textContent = `Q ${s[band.qKey].toFixed(1)}`;
                 },
             };
-            return h('div', { class: 'eq-band' }, out, input, h('div', { class: 'name', text: band.name }), freq);
+            return h('div', { class: 'eq-band' }, out, input, h('div', { class: 'name', text: band.name }), freq, q);
         }),
     );
-    $('#fx-eq-reset').addEventListener('click', () => pushFx({ bass: 0, low: 0, mid: 0, high: 0, treble: 0 }));
+    $('#fx-eq-reset').addEventListener('click', () =>
+        pushFx({
+            bass: 0,
+            low: 0,
+            mid: 0,
+            high: 0,
+            treble: 0,
+            ...Object.fromEntries(FX_BANDS.map((b) => [b.freqKey, b.freqDefault])),
+            ...Object.fromEntries(FX_BANDS.filter((b) => b.qKey).map((b) => [b.qKey, b.qDefault])),
+        }),
+    );
 
     // output
     $('#fx-output').replaceChildren(
@@ -483,7 +552,7 @@ function buildFxPanel() {
             key: 'outputGain',
             label: 'Volume',
             min: -12,
-            max: 6,
+            max: 12,
             step: 0.5,
             bipolar: true,
             format: (v) => `${v > 0 ? '+' : ''}${v.toFixed(1)} dB`,
@@ -500,6 +569,7 @@ function isFxNeutral(s) {
     return (
         !s.enabled ||
         (s.speed === 1 &&
+            Math.abs(s.pitch) < 0.01 &&
             s.reverbMix < 0.005 &&
             [s.bass, s.treble, s.low, s.mid, s.high, s.outputGain].every((g) => Math.abs(g) < 0.05))
     );
@@ -519,6 +589,13 @@ function renderFx() {
     for (const btn of $$('#fx-speed-quick button')) {
         btn.classList.toggle('active', Math.abs(Number(btn.dataset.v) - s.speed) < 0.001);
     }
+    const pitch = $('#fx-pitch-amount');
+    pitch.value = s.pitch;
+    setFill(pitch, true);
+    $('#fx-pitch-out').textContent = fmtSt(s.pitch);
+    for (const btn of $$('#fx-pitch-quick button')) {
+        btn.classList.toggle('active', Math.abs(Number(btn.dataset.v) - s.pitch) < 0.001);
+    }
     for (const el of Object.values(fxEls)) el.render(s);
     for (const btn of $$('#fx-presets .preset')) btn.classList.toggle('active', btn.dataset.id === app.fx.activePreset);
 
@@ -526,9 +603,8 @@ function renderFx() {
     const active = !isFxNeutral(s);
     const badge = $('#fx-badge');
     badge.hidden = !active;
-    badge.textContent = s.speed !== 1 ? `${s.speed.toFixed(2)}×` : 'On';
+    badge.textContent = s.speed !== 1 ? `${s.speed.toFixed(2)}×` : Math.abs(s.pitch) >= 0.01 ? fmtSt(s.pitch) : 'On';
     $('#fx-chip').classList.toggle('on', active);
-    $('#np-fx').classList.toggle('on', active);
     $('#fx-chip .label').textContent = active
         ? app.fx.presets.find((p) => p.id === app.fx.activePreset)?.name || 'Custom'
         : 'Effects';
@@ -596,7 +672,7 @@ let dragBand = null;
 
 const F_MIN = 30;
 const F_MAX = 16000;
-const DB_RANGE = 18;
+const DB_RANGE = 24;
 
 function freqToX(f, w) {
     return (Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN)) * w;
@@ -612,7 +688,7 @@ function yToDb(y, hgt) {
 }
 
 function bandFreq(band, s) {
-    return band.freqKey ? s[band.freqKey] : band.freq;
+    return s[band.freqKey];
 }
 
 function computeCurve(points) {
@@ -622,7 +698,6 @@ function computeCurve(points) {
         curveFilters = FX_BANDS.map((b) => {
             const f = offline.createBiquadFilter();
             f.type = b.type;
-            f.Q.value = b.q;
             return f;
         });
     }
@@ -634,6 +709,7 @@ function computeCurve(points) {
     FX_BANDS.forEach((b, i) => {
         const f = curveFilters[i];
         f.frequency.value = bandFreq(b, s);
+        if (b.qKey) f.Q.value = s[b.qKey];
         f.gain.value = s.enabled ? s[b.key] : 0;
         f.getFrequencyResponse(freqs, mag, phase);
         for (let k = 0; k < points; k++) total[k] += 20 * Math.log10(Math.max(mag[k], 1e-6));
@@ -677,18 +753,18 @@ function setupScope() {
     c.addEventListener('pointermove', (e) => {
         if (dragBand) {
             const r = c.getBoundingClientRect();
-            const patch = { [dragBand.key]: Math.round(clamp(yToDb(e.clientY - r.top, r.height), -15, 15) * 2) / 2 };
-            if (dragBand.freqKey) {
-                const f = xToFreq(clamp(e.clientX - r.left, 0, r.width), r.width);
-                patch[dragBand.freqKey] = Math.round(clamp(f, dragBand.range[0], dragBand.range[1]));
-            }
+            const patch = {
+                [dragBand.key]: Math.round(clamp(yToDb(e.clientY - r.top, r.height), -GAIN_MAX, GAIN_MAX) * 2) / 2,
+            };
+            const f = xToFreq(clamp(e.clientX - r.left, 0, r.width), r.width);
+            patch[dragBand.freqKey] = Math.round(clamp(f, dragBand.range[0], dragBand.range[1]));
             pushFx(patch);
             return;
         }
         const band = pick(e);
         if (band !== hoverBand) {
             hoverBand = band;
-            c.style.cursor = band ? (band.freqKey ? 'move' : 'ns-resize') : 'default';
+            c.style.cursor = band ? 'move' : 'default';
             scopeDirty = true;
         }
     });
@@ -715,6 +791,19 @@ function setupScope() {
         const band = pick(e);
         if (band) pushFx({ [band.key]: 0 });
     });
+    // scrolling over a peaking band's point changes its width
+    c.addEventListener(
+        'wheel',
+        (e) => {
+            const band = hoverBand || pick(e);
+            if (!band || !band.qKey) return;
+            e.preventDefault();
+            const cur = fx()[band.qKey];
+            const next = clamp(cur * Math.pow(1.15, e.deltaY < 0 ? 1 : -1), Q_RANGE[0], Q_RANGE[1]);
+            pushFx({ [band.qKey]: Math.round(next * 100) / 100 });
+        },
+        { passive: false },
+    );
 }
 
 shell.on('fx:spectrum', (bands) => {
@@ -822,7 +911,8 @@ function drawScope() {
         g.strokeStyle = surface;
         g.stroke();
         if (hot) {
-            const label = `${band.name}  ${fmtHz(bandFreq(band, s))} Hz  ${s[band.key] > 0 ? '+' : ''}${s[band.key].toFixed(1)} dB`;
+            const q = band.qKey ? `  Q ${s[band.qKey].toFixed(1)}` : '';
+            const label = `${band.name}  ${fmtHz(bandFreq(band, s))} Hz  ${s[band.key] > 0 ? '+' : ''}${s[band.key].toFixed(1)} dB${q}`;
             g.font = '500 11px "Geist Mono", monospace';
             const tw = g.measureText(label).width + 12;
             const lx = clamp(x - tw / 2, 4, w - tw - 4);
@@ -1100,8 +1190,17 @@ const PAGES = {
             group(
                 'Window',
                 row(
-                    'Keep running in the tray',
-                    'Closing or minimizing hides the window instead of quitting.',
+                    'When I close the window',
+                    null,
+                    segmentedCtl('closeAction', [
+                        ['ask', 'Ask'],
+                        ['tray', 'Go to tray'],
+                        ['quit', 'Quit'],
+                    ]),
+                ),
+                row(
+                    'Minimize to tray',
+                    'The minimize button hides the window into the tray.',
                     switchCtl('minimizeToTray'),
                 ),
                 row('Install updates automatically', null, switchCtl('autoUpdaterEnabled')),
@@ -1689,6 +1788,66 @@ function renderDiscordPreview() {
     host.replaceChildren(card);
 }
 
+// ---- first close: tray or quit
+
+function closePrompt() {
+    if (document.querySelector('.modal-backdrop[data-kind="close"]')) return;
+    app.modalOpen = true;
+    const remember = h('input', { type: 'checkbox', checked: true });
+    const finish = (action) => {
+        app.modalOpen = false;
+        backdrop.remove();
+        updateViewVisibility();
+        if (action) shell.invoke('app:close-choice', { action, remember: remember.checked });
+    };
+    const choice = (action, iconName, title, desc) =>
+        h(
+            'button',
+            { class: 'choice', onclick: () => finish(action) },
+            icon(iconName),
+            h('span', null, h('strong', { text: title }), h('small', { text: desc })),
+        );
+    const backdrop = h(
+        'div',
+        { class: 'modal-backdrop', 'data-kind': 'close', onclick: (e) => e.target === backdrop && finish(null) },
+        h(
+            'div',
+            { class: 'modal' },
+            h('h3', { text: 'Close SoundCloud Client?' }),
+            h('p', { text: 'Keep it in the tray so your music and Discord status keep going, or quit completely.' }),
+            h(
+                'div',
+                { class: 'choices' },
+                choice(
+                    'tray',
+                    'panel',
+                    'Keep running in the tray',
+                    'Music keeps playing. Click the tray icon to come back.',
+                ),
+                choice('quit', 'logout', 'Quit', 'Stops playback and closes the app.'),
+            ),
+            h(
+                'div',
+                { class: 'actions' },
+                h(
+                    'label',
+                    { class: 'remember', style: { marginRight: 'auto' } },
+                    h('span', { class: 'switch' }, remember, h('span')),
+                    'Don’t ask again',
+                ),
+                h('button', { class: 'btn ghost', text: 'Cancel', onclick: () => finish(null) }),
+            ),
+        ),
+    );
+    document.body.append(backdrop);
+    updateViewVisibility();
+}
+
+document.addEventListener('keydown', (e) => {
+    const prompt = document.querySelector('.modal-backdrop[data-kind="close"]');
+    if (e.key === 'Escape' && prompt) prompt.querySelector('.btn.ghost').click();
+});
+
 // ------------------------------------------------------------------ main-process events
 
 shell.on('settings:changed', ({ key, value }) => {
@@ -1699,6 +1858,7 @@ shell.on('toast', ({ message, kind }) => toast(message, kind));
 shell.on('ui:open-settings', (section) => openSettings(typeof section === 'string' ? section : undefined));
 shell.on('ui:toggle-settings', () => (app.settingsOpen ? closeSettings() : openSettings()));
 shell.on('ui:open-fx', () => toggleFx(true));
+shell.on('ui:close-prompt', closePrompt);
 shell.on('ui:toggle-fx', () => toggleFx());
 shell.on('ui:focus-search', () => {
     const input = $('#search-input');

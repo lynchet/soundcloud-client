@@ -3,11 +3,13 @@ import { FX_DEFAULTS, FX_PRESETS, sanitizeFxState } from './fxTypes';
 
 describe('sanitizeFxState', () => {
     it('clamps out-of-range values', () => {
-        const s = sanitizeFxState({ speed: 9, bass: -99, reverbMix: 2, midFreq: 1 });
+        const s = sanitizeFxState({ speed: 9, bass: -99, reverbMix: 2, midFreq: 1, pitch: 40, lowQ: 0 });
         expect(s.speed).toBe(1.5);
-        expect(s.bass).toBe(-15);
+        expect(s.bass).toBe(-24);
         expect(s.reverbMix).toBe(1);
-        expect(s.midFreq).toBe(400);
+        expect(s.midFreq).toBe(300);
+        expect(s.pitch).toBe(12);
+        expect(s.lowQ).toBe(0.3);
     });
 
     it('ignores garbage and keeps the base', () => {

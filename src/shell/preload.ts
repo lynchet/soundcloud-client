@@ -36,6 +36,7 @@ const INVOKE = new Set([
     'lastfm:disconnect',
     'accounts:get',
     'app:info',
+    'app:close-choice',
     'app:open-external',
     'app:open-folder',
     'themes:list',
@@ -61,6 +62,7 @@ const ON = new Set([
     'ui:open-fx',
     'ui:toggle-fx',
     'ui:focus-search',
+    'ui:close-prompt',
 ]);
 
 contextBridge.exposeInMainWorld('shell', {
