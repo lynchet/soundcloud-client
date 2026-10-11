@@ -41,8 +41,9 @@ interrupts playback.
 - 5-band EQ with ±24 dB per band: bass and treble shelves plus low, mid and high bands. Every band's frequency moves,
   and low/mid/high have an adjustable width (Q). Drag the points on the graph, scroll over a point to change its width,
   or scroll the frequency and Q values under each fader
-- Automatic headroom before the EQ so big boosts stay punchy instead of getting squashed by the limiter
-- Output volume ±12 dB with a limiter so boosts don't clip
+- A soft clipper on the output instead of a limiter: boosts get louder rather than pulling the whole mix down, and peaks
+  are rounded off instead of clipping
+- Output volume ±12 dB
 - Presets: Slowed + Reverb, Nightcore, Bass Boost, Vocal, Lo-fi, Pitched Down, Concert Hall
 - Live spectrum analyser
 - Remembered between sessions

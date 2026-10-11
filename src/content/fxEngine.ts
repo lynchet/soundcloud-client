@@ -136,12 +136,24 @@ export function fxEngine(initialState: FxState): void {
         return s.enabled ? Math.pow(2, s.pitch / 12) : 1;
     }
 
-    // Boosting into the limiter just gets flattened back down, which is why big bass boosts
-    // sounded weak. Pull the level down before the EQ by part of the largest boost so the
-    // boost survives; the limiter is only there for peaks now.
-    function headroomDb(s: FxState): number {
-        const maxBoost = Math.max(0, s.bass, s.low, s.mid, s.high, s.treble);
-        return -maxBoost * 0.6;
+    // Boosts push peaks past full scale. A brickwall compressor pulled the whole mix down
+    // to make room (bass up = everything quieter), and pre-attenuating did the same thing
+    // up front. Instead, a soft clipper: untouched below ~80% of full scale, then a tanh
+    // knee that rounds peaks off. Loudness stays, and boosted bass gets a little warmth.
+    let clipCurve: Float32Array | null = null;
+    function softClipCurve(): Float32Array {
+        if (clipCurve) return clipCurve;
+        const n = 8192;
+        const range = 2; // the shaper sees input scaled by 1/range
+        const knee = 0.8;
+        clipCurve = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+            const a = ((i / (n - 1)) * 2 - 1) * range;
+            const m = Math.abs(a);
+            const y = m <= knee ? m : knee + (1 - knee) * Math.tanh((m - knee) / (1 - knee));
+            clipCurve[i] = Math.sign(a) * y;
+        }
+        return clipCurve;
     }
 
     function desiredRate(): number {
@@ -243,7 +255,7 @@ export function fxEngine(initialState: FxState): void {
 
     // ---------- chain ----------
     //   input -> direct ---------------------------------------------------> output -> analyser
-    //     \---> bass > low > mid > high > treble -+-> dry --> sum > limiter > processed -/
+    //     \---> bass > low > mid > high > treble -+-> dry --> sum > softclip > processed -/
     //                                             \-> send > convA/B > wetA/B -/
     // Bypass is a crossfade between `direct` and `processed`, never a reconnect, so
     // toggling effects or crossing "flat" doesn't click.
@@ -272,7 +284,6 @@ export function fxEngine(initialState: FxState): void {
             pitchIn: gain(1),
             pitchOut: gain(1),
             pitchNode: null,
-            preamp: gain(1),
             bass: make('lowshelf', state.bassFreq),
             low: make('peaking', state.lowFreq, state.lowQ),
             mid: make('peaking', state.midFreq, state.midQ),
@@ -283,7 +294,8 @@ export function fxEngine(initialState: FxState): void {
             convs: [ctx.createConvolver(), ctx.createConvolver()],
             wets: [gain(0), gain(0)],
             sum: gain(1),
-            limiter: ctx.createDynamicsCompressor(),
+            clipIn: gain(0.5),
+            clipper: ctx.createWaveShaper(),
             processed: gain(0),
             output: gain(1),
             analyser: ctx.createAnalyser(),
@@ -295,11 +307,8 @@ export function fxEngine(initialState: FxState): void {
             verbOffTimer: null,
         };
 
-        c.limiter.threshold.value = -1;
-        c.limiter.knee.value = 2;
-        c.limiter.ratio.value = 20;
-        c.limiter.attack.value = 0.002;
-        c.limiter.release.value = 0.12;
+        c.clipper.curve = softClipCurve();
+        c.clipper.oversample = '4x';
         c.analyser.fftSize = 2048;
         c.analyser.smoothingTimeConstant = 0.78;
 
@@ -308,8 +317,7 @@ export function fxEngine(initialState: FxState): void {
         link(c.direct, c.output);
         link(c.input, c.pitchIn);
         link(c.pitchIn, c.pitchOut);
-        link(c.pitchOut, c.preamp);
-        link(c.preamp, c.bass);
+        link(c.pitchOut, c.bass);
         link(c.bass, c.low);
         link(c.low, c.mid);
         link(c.mid, c.high);
@@ -321,8 +329,9 @@ export function fxEngine(initialState: FxState): void {
             link(c.convs[i], c.wets[i]);
             link(c.wets[i], c.sum);
         }
-        link(c.sum, c.limiter);
-        link(c.limiter, c.processed);
+        link(c.sum, c.clipIn);
+        link(c.clipIn, c.clipper);
+        link(c.clipper, c.processed);
         link(c.processed, c.output);
         link(c.output, c.analyser);
 
@@ -360,7 +369,6 @@ export function fxEngine(initialState: FxState): void {
         ramp(c.direct.gain, neutral ? 1 : 0, ctx, 0.02);
         ramp(c.processed.gain, neutral ? 0 : dbToGain(s.outputGain), ctx, 0.02);
 
-        ramp(c.preamp.gain, dbToGain(headroomDb(s)), ctx);
         if (c.pitchNode) c.pitchNode.parameters.get('ratio').setValueAtTime(pitchRatio(s), ctx.currentTime);
 
         ramp(c.bass.gain, s.bass, ctx);
