@@ -1,7 +1,7 @@
 {
     "name": "soundcloud-client",
-    "version": "1.0.0",
-    "description": "SoundCloud desktop client for Windows with Discord Rich Presence, slowed/reverb/EQ effects, ad blocking and Last.fm",
+    "version": "2.0.0",
+    "description": "A SoundCloud desktop app for Windows: its own player and UI, Discord Rich Presence, slowed/reverb/pitch/EQ effects and Last.fm",
     "author": {
         "name": "lynchet"
     },
@@ -10,9 +10,10 @@
         "lint": "eslint ./src",
         "test": "vitest run",
         "test:watch": "vitest",
-        "copy-static": "cpx \"src/shell/**/*.{html,css,js,woff2,txt}\" tsc/shell",
-        "compile": "tsc && npm run copy-static",
-        "dev": "npm run compile && electron ./tsc/main.js --dev",
+        "typecheck": "tsc --noEmit && tsc -p tsconfig.app.json",
+        "build:app": "node scripts/build-app.mjs",
+        "compile": "tsc && node scripts/build-app.mjs",
+        "dev": "tsc && node scripts/build-app.mjs --dev && electron ./tsc/main.js --dev",
         "start": "npm run compile && electron ./tsc/main.js",
         "build": "npm run compile && electron-builder --win --dir --publish never",
         "build-win": "npm run compile && electron-builder --win nsis --publish never",
@@ -38,7 +39,10 @@
         ],
         "files": [
             "tsc/**/*",
-            "!node_modules/electron/**/*"
+            "!node_modules/electron/**/*",
+            "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**",
+            "!node_modules/onnxruntime-node/bin/napi-v6/linux/**",
+            "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**"
         ],
         "directories": {
             "buildResources": "build-resources",
@@ -64,7 +68,10 @@
         },
         "portable": {
             "artifactName": "soundcloud-client-${version}-portable.${ext}"
-        }
+        },
+        "asarUnpack": [
+            "node_modules/onnxruntime-node/bin/napi-v6/win32/x64/**"
+        ]
     },
     "devDependencies": {
         "@eslint/eslintrc": "^3.3.1",
@@ -73,9 +80,9 @@
         "@types/semver": "^7.5.8",
         "@typescript-eslint/eslint-plugin": "^8.54.0",
         "@typescript-eslint/parser": "^8.54.0",
-        "cpx": "^1.5.0",
         "electron": "https://github.com/castlabs/electron-releases#v41.1.1+wvcus",
         "electron-builder": "^26.7.0",
+        "esbuild": "^0.28.2",
         "eslint": "^9.33.0",
         "prettier": "3.6.2",
         "typescript": "^5.9.2",
@@ -83,13 +90,16 @@
         "vitest": "^3.1.3"
     },
     "dependencies": {
-        "@ghostery/adblocker-electron": "^2.11.3",
+        "@preact/signals": "^2.11.4",
         "@xhayper/discord-rpc": "^1.3.0",
         "cross-fetch": "^4.0.0",
         "discord-api-types": "^0.38.18",
         "electron-store": "^8.1.0",
         "electron-updater": "^6.3.4",
-        "electron-window-state": "^5.0.3"
+        "electron-window-state": "^5.0.3",
+        "hls.js": "^1.7.4",
+        "onnxruntime-node": "^1.31.1",
+        "preact": "^11.2.0"
     },
     "productName": "SoundCloud Client"
 }

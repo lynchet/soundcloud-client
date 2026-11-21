@@ -3,35 +3,36 @@ import {
     BrowserWindow,
     Menu,
     ipcMain,
-    WebContentsView,
     Tray,
     nativeImage,
+    net,
+    protocol,
     shell,
     components,
     session as electronSession,
     type IpcMainEvent,
     type IpcMainInvokeEvent,
-    type WebContents,
 } from 'electron';
-import { ElectronBlocker, fullLists } from '@ghostery/adblocker-electron';
-import { readFileSync, writeFileSync } from 'fs';
-import fetch from 'cross-fetch';
 import path = require('path');
+import * as fs from 'fs';
+import { Readable } from 'stream';
+import { pathToFileURL } from 'url';
 import { ProxyService } from './services/proxyService';
 import { PresenceService } from './services/presenceService';
 import { LastFmService } from './services/lastFmService';
 import { TranslationService } from './services/translationService';
 import { ThumbarService } from './services/thumbarService';
 import { WebhookService } from './services/webhookService';
-import { ThemeService } from './services/themeService';
 import { ShortcutService } from './services/shortcutService';
-import { PluginService } from './services/pluginService';
 import { FxService } from './services/fxService';
-import { applyContentStyle } from './services/contentStyleService';
-import { audioMonitorScript } from './services/audioMonitorService';
-import type { TrackInfo } from './types';
-import type { FxState } from './content/fxTypes';
-import { validateTrackUpdatePayload } from './validation';
+import { ScBridge, BridgeError, BLOCKED, type ScRequest } from './services/scBridge';
+import { ChallengeWindow } from './services/challengeWindow';
+import { SeparatorService, sanitizeMeta } from './services/separatorService';
+import { LocalLibrary } from './services/localLibrary';
+import { AuthService } from './services/authService';
+import { TelemetryService, type AudioEventInput } from './services/telemetryService';
+import type { FxState } from './shared/fxTypes';
+import { validateTrackInfo } from './shared/validation';
 
 const Store = require('electron-store');
 const { autoUpdater } = require('electron-updater');
@@ -40,10 +41,10 @@ const windowStateManager = require('electron-window-state');
 export const RESOURCES_PATH = app.isPackaged
     ? path.join(process.resourcesPath, 'assets')
     : path.join(__dirname, '../assets');
+const APP_DIR = path.join(__dirname, 'app');
 
 const store = new Store({
     defaults: {
-        adBlocker: true,
         proxyEnabled: false,
         proxyHost: '',
         proxyPort: '',
@@ -67,15 +68,16 @@ const store = new Store({
         closeAction: 'ask',
         trackParserEnabled: true,
         autoUpdaterEnabled: true,
-        hidePromotions: true,
-        hideEventsNearYou: true,
-        hideArtistUpsells: true,
         uiScale: 1,
-        sidebarCollapsed: false,
-        fxPanelOpen: false,
+        rightPanel: 'none',
         fxRemember: true,
         fxSpectrum: true,
-        startPage: '/discover',
+        instrumentalAutoAdd: false,
+        glow: true,
+        autoplay: true,
+        volume: 0.8,
+        audioQuality: 'high',
+        startPage: 'home',
         accounts: [{ id: 'default', name: 'Main Account' }],
         currentAccountId: 'default',
     },
@@ -84,16 +86,22 @@ const store = new Store({
 });
 
 const devMode = process.argv.includes('--dev');
-const SOUNDCLOUD_ORIGIN = 'https://soundcloud.com';
 const TITLEBAR_HEIGHT = 44;
 
-// Claim the Chromium version Electron actually ships instead of a stale hardcoded one;
-// mismatched UA / client hints is what trips SoundCloud's "you have been blocked" wall.
+// Same UA and client hints as the Chromium we ship, so every request (API, media,
+// sign-in) presents as one consistent browser.
 const chromeMajor = (process.versions.chrome || '146').split('.')[0];
 const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 const SEC_CH_UA = `"Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}", "Not-A.Brand";v="99"`;
 app.userAgentFallback = USER_AGENT;
 app.setAppUserModelId('com.soundcloud-client.desktop');
+
+protocol.registerSchemesAsPrivileged([
+    {
+        scheme: 'app',
+        privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+    },
+]);
 
 if (!app.requestSingleInstanceLock()) {
     app.quit();
@@ -101,11 +109,9 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 let mainWindow: BrowserWindow | null = null;
-let contentView: WebContentsView | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let isDarkTheme = store.get('theme') !== 'light';
-let spectrumWanted = false;
 
 let translationService: TranslationService;
 let proxyService: ProxyService;
@@ -113,95 +119,46 @@ let presenceService: PresenceService;
 let lastFmService: LastFmService;
 let webhookService: WebhookService;
 let thumbarService: ThumbarService;
-let themeService: ThemeService;
 let shortcutService: ShortcutService;
-let pluginService: PluginService;
 let fxService: FxService;
-
-let lastTrackInfo: TrackInfo = {
-    title: '',
-    author: '',
-    artwork: '',
-    elapsed: '',
-    duration: '',
-    isPlaying: false,
-    isLiked: false,
-    url: '',
-    authorUrl: '',
-};
+let bridge: ScBridge;
+let auth: AuthService;
+let telemetry: TelemetryService;
+let challenge: ChallengeWindow;
+let separator: SeparatorService;
+let library: LocalLibrary;
 
 // ---------------------------------------------------------------- helpers
 
-function shellContents(): WebContents | null {
-    return mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
-}
-
-function sendToShell(channel: string, ...args: unknown[]): void {
-    shellContents()?.send(channel, ...args);
-}
-
-function sendToContent(channel: string, ...args: unknown[]): void {
-    if (contentView && !contentView.webContents.isDestroyed()) contentView.webContents.send(channel, ...args);
+function sendToApp(channel: string, ...args: unknown[]): void {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
 }
 
 export function queueToastNotification(message: string, kind: 'info' | 'success' | 'error' = 'info'): void {
-    sendToShell('toast', { message, kind });
+    sendToApp('toast', { message, kind });
 }
 
-function isFromShell(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+function sendCommand(command: string): void {
+    sendToApp('player:command', command);
+}
+
+function isFromApp(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
     return !!mainWindow && event.sender.id === mainWindow.webContents.id;
 }
 
-function isTrustedSoundCloudSender(event: IpcMainEvent): boolean {
-    if (!contentView || event.sender.id !== contentView.webContents.id) return false;
-    try {
-        const url = new URL(event.senderFrame?.url || event.sender.getURL());
-        return (
-            url.protocol === 'https:' && (url.hostname === 'soundcloud.com' || url.hostname.endsWith('.soundcloud.com'))
-        );
-    } catch {
-        return false;
-    }
-}
-
-function navState() {
-    const contents = contentView?.webContents;
-    if (!contents) return { canGoBack: false, canGoForward: false, loading: true, url: '' };
-    return {
-        canGoBack: contents.navigationHistory.canGoBack(),
-        canGoForward: contents.navigationHistory.canGoForward(),
-        loading: contents.isLoading(),
-        url: contents.getURL(),
-    };
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- IPC payloads are validated per handler
-function onShell(channel: string, handler: (...args: any[]) => void): void {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- payloads are validated per handler
+function onApp(channel: string, handler: (...args: any[]) => void): void {
     ipcMain.on(channel, (event, ...args) => {
-        if (isFromShell(event)) handler(...args);
+        if (isFromApp(event)) handler(...args);
     });
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- IPC payloads are validated per handler
-function handleShell(channel: string, handler: (...args: any[]) => unknown): void {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- payloads are validated per handler
+function handleApp(channel: string, handler: (...args: any[]) => unknown): void {
     ipcMain.handle(channel, (event, ...args) => {
-        if (!isFromShell(event)) throw new Error('Blocked IPC sender');
+        if (!isFromApp(event)) throw new Error('Blocked IPC sender');
         return handler(...args);
     });
-}
-
-function soundcloudUrl(pathOrUrl: string): string | null {
-    try {
-        const url = new URL(pathOrUrl, SOUNDCLOUD_ORIGIN);
-        if (
-            url.protocol !== 'https:' ||
-            !(url.hostname === 'soundcloud.com' || url.hostname.endsWith('.soundcloud.com'))
-        )
-            return null;
-        return url.toString();
-    } catch {
-        return null;
-    }
 }
 
 function showWindow(): void {
@@ -211,78 +168,27 @@ function showWindow(): void {
     mainWindow.focus();
 }
 
-function shellPalette() {
-    return isDarkTheme ? { background: '#050506', symbol: '#f7f7f8' } : { background: '#e9e9ec', symbol: '#0a0a0c' };
+function palette() {
+    return isDarkTheme ? { background: '#020203', symbol: '#f7f7f8' } : { background: '#ebebee', symbol: '#0a0a0c' };
 }
 
 function applyWindowTheme(): void {
     if (!mainWindow) return;
-    const palette = shellPalette();
-    mainWindow.setBackgroundColor(palette.background);
+    const p = palette();
+    mainWindow.setBackgroundColor(p.background);
     try {
-        mainWindow.setTitleBarOverlay({
-            color: palette.background,
-            symbolColor: palette.symbol,
-            height: TITLEBAR_HEIGHT,
-        });
+        mainWindow.setTitleBarOverlay({ color: p.background, symbolColor: p.symbol, height: TITLEBAR_HEIGHT });
     } catch {
         /* overlay unsupported */
     }
-    contentView?.setBackgroundColor(isDarkTheme ? '#0c0c0d' : '#ffffff');
 }
 
-function refreshContentStyle(): void {
-    if (!contentView) return;
-    applyContentStyle(contentView.webContents, {
-        isDark: isDarkTheme,
-        hidePromotions: store.get('hidePromotions', true),
-        hideEventsNearYou: store.get('hideEventsNearYou', true),
-        hideArtistUpsells: store.get('hideArtistUpsells', true),
-        customThemeCSS: themeService.getCurrentCustomThemeCSS(),
-    });
-    sendToShell('theme:colors', themeService.getCurrentThemeColors());
-}
-
-/**
- * Navigates inside SoundCloud's single-page app. loadURL() would tear the page down and
- * stop playback, so internal routes go through SoundCloud's own link router by clicking a
- * synthetic anchor. Falls back to a real load if the router didn't pick it up.
- */
-async function navigateInApp(url: string): Promise<void> {
-    const contents = contentView?.webContents;
-    if (!contents) return;
-    const target = new URL(url);
-    let current: URL | null = null;
-    try {
-        current = new URL(contents.getURL());
-    } catch {
-        /* nothing loaded yet */
-    }
-    if (!current || current.hostname !== 'soundcloud.com' || contents.isLoading()) {
-        contents.loadURL(url);
-        return;
-    }
-    const route = target.pathname + target.search;
-    const handled = await contents
-        .executeJavaScript(
-            `(() => {
-                const a = document.createElement('a');
-                a.href = ${JSON.stringify(route)};
-                a.style.display = 'none';
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                return location.pathname + location.search;
-            })()`,
-        )
-        .catch(() => null);
-    if (handled !== route && new URL(contents.getURL()).pathname !== target.pathname) contents.loadURL(url);
-}
-
-function clickInPage(selector: string): void {
-    contentView?.webContents
-        .executeJavaScript(`document.querySelector(${JSON.stringify(selector)})?.click();`)
-        .catch(() => {});
+function fmt(ms: number): string {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = String(s % 60).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
 /** Third line of the Discord card: what the effects are doing, or nothing. */
@@ -305,6 +211,87 @@ function effectsLabel(): string | null {
     return label ? label.charAt(0).toUpperCase() + label.slice(1) : null;
 }
 
+// ---------------------------------------------------------------- sessions
+
+function configureSession(target: Electron.Session, isAppSession: boolean): void {
+    target.setUserAgent(USER_AGENT);
+    target.webRequest.onBeforeSendHeaders(
+        {
+            urls: [
+                'https://*.soundcloud.com/*',
+                'https://soundcloud.com/*',
+                'https://*.soundcloud.cloud/*',
+                'https://*.sndcdn.com/*',
+            ],
+        },
+        (details, cb) => {
+            const headers = details.requestHeaders;
+            if (headers['sec-ch-ua'] !== undefined) headers['sec-ch-ua'] = SEC_CH_UA;
+            if (headers['sec-ch-ua-platform'] !== undefined) headers['sec-ch-ua-platform'] = '"Windows"';
+            // streams and artwork fetched by our player present like the web app's
+            if (isAppSession && mainWindow && details.webContentsId === mainWindow.webContents.id) {
+                if (headers['Origin']) headers['Origin'] = 'https://soundcloud.com';
+                headers['Referer'] = 'https://soundcloud.com/';
+            }
+            cb({ requestHeaders: headers });
+        },
+    );
+    target.setPermissionRequestHandler((_wc, permission, callback) => {
+        callback(['media', 'mediaKeySystem', 'fullscreen', 'clipboard-sanitized-write'].includes(permission));
+    });
+}
+
+/** Serves an audio file with byte ranges, so the player can seek in it. */
+async function serveAudio(file: string | null, request: Request): Promise<Response> {
+    const stat = file ? await fs.promises.stat(file).catch(() => null) : null;
+    if (!file || !stat?.isFile()) return new Response('Not found', { status: 404 });
+    const size = stat.size;
+    const headers: Record<string, string> = {
+        'Content-Type': 'audio/wav',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+    };
+    const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
+    let start = 0;
+    let end = size - 1;
+    if (range && (range[1] || range[2])) {
+        if (range[1]) {
+            start = Number(range[1]);
+            if (range[2]) end = Math.min(size - 1, Number(range[2]));
+        } else {
+            start = Math.max(0, size - Number(range[2]));
+        }
+        if (start > end || start >= size) {
+            return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+        }
+        headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    }
+    headers['Content-Length'] = String(end - start + 1);
+    const body = Readable.toWeb(fs.createReadStream(file, { start, end })) as ReadableStream;
+    return new Response(body, { status: range && (range[1] || range[2]) ? 206 : 200, headers });
+}
+
+function registerAppProtocol(target: Electron.Session): void {
+    target.protocol.handle('app', async (request) => {
+        const url = new URL(request.url);
+        if (url.host !== 'client') return new Response('Not found', { status: 404 });
+        const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
+        // instrumentals: kept ones live in the library, fresh ones in a temp folder until kept
+        const local = /^(local|local-temp)\/([^/]+)$/.exec(rel);
+        if (local) {
+            const name = local[2];
+            return serveAudio(local[1] === 'local' ? library.filePath(name) : separator.tempFile(name), request);
+        }
+        const file = path.normalize(path.join(APP_DIR, rel));
+        if (!file.startsWith(APP_DIR + path.sep)) return new Response('Forbidden', { status: 403 });
+        const res = await net.fetch(pathToFileURL(file).toString());
+        // local files are cheap to read; never let the HTTP cache serve a bundle from a previous version
+        const headers = new Headers(res.headers);
+        headers.set('Cache-Control', 'no-store');
+        return new Response(res.body, { status: res.status, headers });
+    });
+}
+
 // ---------------------------------------------------------------- updater / tray
 
 function setupUpdater(): void {
@@ -312,7 +299,6 @@ function setupUpdater(): void {
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.removeAllListeners();
-    autoUpdater.on('update-available', () => queueToastNotification('Update available, downloading…'));
     autoUpdater.on('update-downloaded', () =>
         queueToastNotification('Update ready, installs when you quit', 'success'),
     );
@@ -327,26 +313,11 @@ function setupTray(): void {
     tray.setToolTip('SoundCloud Client');
     tray.setContextMenu(
         Menu.buildFromTemplate([
-            { label: 'Show SoundCloud', click: showWindow },
+            { label: 'Show SoundCloud Client', click: showWindow },
             { type: 'separator' },
-            { label: 'Play / Pause', click: () => clickInPage('.playControl') },
-            { label: 'Next', click: () => clickInPage('.skipControl__next') },
-            { label: 'Previous', click: () => clickInPage('.skipControl__previous') },
-            { type: 'separator' },
-            {
-                label: 'Audio Effects',
-                click: () => {
-                    showWindow();
-                    sendToShell('ui:open-fx');
-                },
-            },
-            {
-                label: 'Settings',
-                click: () => {
-                    showWindow();
-                    sendToShell('ui:open-settings');
-                },
-            },
+            { label: 'Play / Pause', click: () => sendCommand('toggle') },
+            { label: 'Next', click: () => sendCommand('next') },
+            { label: 'Previous', click: () => sendCommand('prev') },
             { type: 'separator' },
             {
                 label: 'Quit',
@@ -360,72 +331,14 @@ function setupTray(): void {
     tray.on('click', showWindow);
 }
 
-/** The tray exists whenever closing or minimizing can hide the window into it. */
-function syncTray(): void {
-    if (store.get('minimizeToTray') || store.get('closeAction') === 'tray') setupTray();
-    else destroyTray();
-}
-
 function destroyTray(): void {
     tray?.destroy();
     tray = null;
 }
 
-// ---------------------------------------------------------------- session
-
-function configureSession(target: Electron.Session): void {
-    target.setUserAgent(USER_AGENT);
-    // Only align client-hint brands with the UA. The old build rewrote Sec-Fetch-*/Accept
-    // on every request (API calls included) to look like top-level navigations.
-    target.webRequest.onBeforeSendHeaders(
-        { urls: ['https://*.soundcloud.com/*', 'https://soundcloud.com/*'] },
-        (details, cb) => {
-            const headers = details.requestHeaders;
-            if (headers['sec-ch-ua'] !== undefined) headers['sec-ch-ua'] = SEC_CH_UA;
-            if (headers['sec-ch-ua-platform'] !== undefined) headers['sec-ch-ua-platform'] = '"Windows"';
-            cb({ requestHeaders: headers });
-        },
-    );
-    target.setPermissionRequestHandler((_wc, permission, callback) => {
-        callback(
-            ['media', 'mediaKeySystem', 'notifications', 'fullscreen', 'clipboard-sanitized-write'].includes(
-                permission,
-            ),
-        );
-    });
-}
-
-let adBlocker: ElectronBlocker | null = null;
-let adBlockerSession: Electron.Session | null = null;
-let adBlockerActive = false;
-
-async function setAdBlocker(enabled: boolean): Promise<void> {
-    if (!adBlockerSession) return;
-    try {
-        if (enabled && !adBlockerActive) {
-            if (!adBlocker) {
-                const cachePath = path.join(app.getPath('userData'), 'adblock-engine.bin');
-                adBlocker = await ElectronBlocker.fromLists(
-                    fetch,
-                    fullLists,
-                    { enableCompression: true },
-                    {
-                        path: cachePath,
-                        read: async (...args) => readFileSync(...args),
-                        write: async (...args) => writeFileSync(...args),
-                    },
-                );
-            }
-            adBlocker.enableBlockingInSession(adBlockerSession);
-            adBlockerActive = true;
-        } else if (!enabled && adBlockerActive && adBlocker) {
-            adBlocker.disableBlockingInSession(adBlockerSession);
-            adBlockerActive = false;
-        }
-    } catch (error) {
-        console.error('Ad blocker toggle failed:', error);
-        queueToastNotification('Could not load the ad block lists', 'error');
-    }
+function syncTray(): void {
+    if (store.get('minimizeToTray') || store.get('closeAction') === 'tray') setupTray();
+    else destroyTray();
 }
 
 // ---------------------------------------------------------------- settings
@@ -438,14 +351,14 @@ const SETTINGS_SCHEMA: Record<string, SettingType> = {
     autoUpdaterEnabled: 'boolean',
     uiScale: 'number',
     startPage: 'string',
-    sidebarCollapsed: 'boolean',
-    fxPanelOpen: 'boolean',
+    rightPanel: 'string',
     fxRemember: 'boolean',
     fxSpectrum: 'boolean',
-    adBlocker: 'boolean',
-    hidePromotions: 'boolean',
-    hideEventsNearYou: 'boolean',
-    hideArtistUpsells: 'boolean',
+    instrumentalAutoAdd: 'boolean',
+    glow: 'boolean',
+    autoplay: 'boolean',
+    volume: 'number',
+    audioQuality: 'string',
     trackParserEnabled: 'boolean',
     discordRichPresence: 'boolean',
     displayWhenIdling: 'boolean',
@@ -465,9 +378,14 @@ const SETTINGS_SCHEMA: Record<string, SettingType> = {
     proxyPort: 'string',
     proxyUser: 'string',
     proxyPassword: 'string',
-    customTheme: 'string',
 };
-const RESTART_KEYS = new Set<string>();
+const ENUMS: Record<string, string[]> = {
+    theme: ['dark', 'light'],
+    closeAction: ['ask', 'tray', 'quit'],
+    rightPanel: ['none', 'queue', 'effects'],
+    audioQuality: ['high', 'low'],
+    startPage: ['home', 'feed', 'library', 'likes', 'history'],
+};
 
 function getAllSettings(): Record<string, unknown> {
     const out: Record<string, unknown> = {};
@@ -475,43 +393,31 @@ function getAllSettings(): Record<string, unknown> {
     const proxyData = store.get('proxyData', { user: '', password: '' });
     out.proxyUser = proxyData?.user ?? '';
     out.proxyPassword = proxyData?.password ?? '';
-    out.customTheme = store.get('customTheme', 'none') || 'none';
     out.lastFmConnected = !!store.get('lastFmSessionKey');
     return out;
 }
 
-const proxyApplyDebounce: { timer: NodeJS.Timeout | null } = { timer: null };
+let proxyTimer: NodeJS.Timeout | null = null;
 
-async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; restartRequired?: boolean }> {
+async function setSetting(key: string, value: unknown): Promise<{ ok: boolean }> {
     const type = SETTINGS_SCHEMA[key];
     if (!type || typeof value !== type) return { ok: false };
     if (typeof value === 'string' && value.length > 2048) return { ok: false };
     if (typeof value === 'number' && !isFinite(value)) return { ok: false };
-    if (key === 'closeAction' && !['ask', 'tray', 'quit'].includes(value as string)) return { ok: false };
+    if (ENUMS[key] && !ENUMS[key].includes(value as string)) return { ok: false };
 
     if (key === 'proxyUser' || key === 'proxyPassword') {
         const proxyData = { ...store.get('proxyData', { user: '', password: '' }) };
         proxyData[key === 'proxyUser' ? 'user' : 'password'] = value;
         store.set('proxyData', proxyData);
-    } else if (key === 'customTheme') {
-        if (value === 'none') themeService.removeCustomTheme();
-        else if (!themeService.applyCustomTheme(value as string)) return { ok: false };
     } else {
         store.set(key, value);
     }
 
     switch (key) {
-        case 'adBlocker':
-            await setAdBlocker(value as boolean);
-            break;
-        case 'discordShowEffects':
-            presenceService.setEffectsLabel(effectsLabel());
-            break;
         case 'theme':
             isDarkTheme = value !== 'light';
             applyWindowTheme();
-            refreshContentStyle();
-            pluginService?.notifyThemeChange(isDarkTheme);
             break;
         case 'minimizeToTray':
         case 'closeAction':
@@ -521,13 +427,7 @@ async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; r
             if (value) setupUpdater();
             break;
         case 'uiScale':
-            contentView?.webContents.setZoomFactor(Math.min(2, Math.max(0.5, value as number)));
-            break;
-        case 'hidePromotions':
-        case 'hideEventsNearYou':
-        case 'hideArtistUpsells':
-        case 'customTheme':
-            refreshContentStyle();
+            mainWindow?.webContents.setZoomFactor(Math.min(1.6, Math.max(0.7, value as number)));
             break;
         case 'discordRichPresence':
         case 'discordClientId':
@@ -539,6 +439,9 @@ async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; r
         case 'statusDisplayType':
         case 'trackParserEnabled':
             presenceService.refresh();
+            break;
+        case 'discordShowEffects':
+            presenceService.setEffectsLabel(effectsLabel());
             break;
         case 'webhookEnabled':
             webhookService.setEnabled(value as boolean);
@@ -552,146 +455,221 @@ async function setSetting(key: string, value: unknown): Promise<{ ok: boolean; r
         case 'proxyEnabled':
         case 'proxyHost':
         case 'proxyPort':
-            if (proxyApplyDebounce.timer) clearTimeout(proxyApplyDebounce.timer);
-            proxyApplyDebounce.timer = setTimeout(() => proxyService.apply(), 600);
+            if (proxyTimer) clearTimeout(proxyTimer);
+            proxyTimer = setTimeout(() => proxyService.apply(), 600);
             break;
     }
 
-    sendToShell('settings:changed', { key, value });
-    return { ok: true, restartRequired: RESTART_KEYS.has(key) };
+    sendToApp('settings:changed', { key, value });
+    return { ok: true };
+}
+
+interface PlayerState {
+    track: {
+        title: string;
+        artist: string;
+        artwork: string;
+        url: string;
+        authorUrl: string;
+        durationMs: number;
+    } | null;
+    isPlaying: boolean;
+    positionMs: number;
+    liked: boolean;
+    heartbeat?: boolean;
+}
+
+async function onPlayerState(state: PlayerState): Promise<void> {
+    if (!state || typeof state !== 'object') return;
+    if (!state.track) {
+        presenceService.clearActivity();
+        thumbarService.update(mainWindow, false, false, false);
+        tray?.setToolTip('SoundCloud Client');
+        return;
+    }
+
+    const info = validateTrackInfo({
+        title: state.track.title,
+        author: state.track.artist,
+        artwork: state.track.artwork,
+        elapsed: fmt(Number(state.positionMs) || 0),
+        duration: fmt(Number(state.track.durationMs) || 0),
+        isPlaying: !!state.isPlaying,
+        isLiked: !!state.liked,
+        url: state.track.url,
+        authorUrl: state.track.authorUrl,
+    });
+    if (!info) return;
+
+    presenceService.updatePresence(info);
+    tray?.setToolTip(`${info.title} — ${info.author}`.slice(0, 120));
+    if (state.heartbeat) return;
+
+    thumbarService.update(mainWindow, info.isPlaying, info.isLiked, true);
+    await Promise.allSettled([
+        store.get('lastFmEnabled')
+            ? lastFmService.updateTrackInfo(
+                  { title: info.title, author: info.author, duration: info.duration, elapsed: info.elapsed },
+                  info.isPlaying,
+              )
+            : Promise.resolve(),
+        webhookService.updateTrackInfo(
+            {
+                title: info.title,
+                author: info.author,
+                duration: info.duration,
+                url: info.url,
+                artwork: info.artwork,
+                elapsed: info.elapsed,
+            },
+            info.isPlaying,
+        ),
+    ]);
 }
 
 // ---------------------------------------------------------------- IPC
 
-function registerShellIpc(): void {
-    // layout
-    onShell('view:bounds', (rect: { x: number; y: number; width: number; height: number }) => {
-        if (!contentView || !rect) return;
-        const bounds = {
-            x: Math.max(0, Math.round(rect.x)),
-            y: Math.max(0, Math.round(rect.y)),
-            width: Math.max(0, Math.round(rect.width)),
-            height: Math.max(0, Math.round(rect.height)),
-        };
-        contentView.setBounds(bounds);
-    });
-    onShell('view:visible', (visible: boolean) => {
-        contentView?.setVisible(!!visible);
-        if (visible) contentView?.webContents.focus();
-    });
+const SC_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
 
-    // navigation
-    handleShell('nav:get', () => navState());
-    onShell('nav:back', () => contentView?.webContents.navigationHistory.goBack());
-    onShell('nav:forward', () => contentView?.webContents.navigationHistory.goForward());
-    onShell('nav:reload', () => contentView?.webContents.reload());
-    onShell('nav:stop', () => contentView?.webContents.stop());
-    onShell('nav:go', (target: string) => {
-        const url = typeof target === 'string' ? soundcloudUrl(target) : null;
-        if (url) navigateInApp(url);
+function registerIpc(): void {
+    // SoundCloud API, always through the bridge page
+    handleApp('sc:request', async (req: ScRequest) => {
+        if (!req || typeof req.path !== 'string' || req.path.length > 4096) return { status: 400, data: null };
+        const method = (req.method ?? 'GET').toUpperCase();
+        if (!SC_METHODS.has(method)) return { status: 400, data: null };
+        try {
+            return await bridge.request({ method, path: req.path, query: req.query, body: req.body, raw: !!req.raw });
+        } catch (error) {
+            const status = error instanceof BridgeError ? error.status : 0;
+            if (status === 403) return { status, data: BLOCKED };
+            return { status, data: error instanceof Error ? error.message : String(error) };
+        }
     });
-    onShell('nav:search', (query: string) => {
-        if (typeof query !== 'string' || !query.trim()) return;
-        navigateInApp(`${SOUNDCLOUD_ORIGIN}/search?q=${encodeURIComponent(query.trim().slice(0, 200))}`);
+    handleApp('sc:session', async () => ({ loggedIn: await bridge.isLoggedIn().catch(() => false) }));
+    handleApp('auth:login', () => auth.login());
+    handleApp('auth:logout', () => auth.logout());
+    handleApp('auth:verify', () => showChallenge(true));
+    onApp('telemetry:audio', (input: AudioEventInput) => {
+        if (!input || typeof input !== 'object') return;
+        const foreground = !!mainWindow && mainWindow.isVisible() && !mainWindow.isMinimized();
+        telemetry.audio({ ...input, foreground }).catch(() => {});
     });
-
-    // playback controls from the shell's now-playing card
-    onShell('player:toggle', () => clickInPage('.playControl'));
-    onShell('player:next', () => clickInPage('.skipControl__next'));
-    onShell('player:prev', () => clickInPage('.skipControl__previous'));
-    onShell('player:like', () => clickInPage('.playbackSoundBadge__like'));
-    onShell('player:open-current', () => {
-        const url = lastTrackInfo.url && soundcloudUrl(lastTrackInfo.url);
-        if (url) navigateInApp(url);
+    onApp('player:state', (state: PlayerState) => {
+        onPlayerState(state).catch((e) => console.warn('player state', e));
     });
 
     // settings
-    handleShell('settings:get-all', () => getAllSettings());
-    handleShell('settings:set', (key: string, value: unknown) => setSetting(key, value));
+    handleApp('settings:get-all', () => getAllSettings());
+    handleApp('settings:set', (key: string, value: unknown) => setSetting(key, value));
 
     // presence
-    handleShell('presence:status', () => presenceService.getStatus());
-    onShell('presence:reconnect', () => presenceService.reconnect());
+    handleApp('presence:status', () => presenceService.getStatus());
+    onApp('presence:reconnect', () => presenceService.reconnect());
 
-    // track
-    handleShell('track:current', () => lastTrackInfo);
-
-    // fx
-    handleShell('fx:get', () => ({
+    // effects state (the audio itself runs in the renderer)
+    handleApp('fx:get', () => ({
         state: fxService.getState(),
         presets: fxService.getPresets(),
         activePreset: fxService.matchPreset(),
-        status: fxService.getEngineStatus(),
     }));
-    handleShell('fx:update', (patch: Partial<FxState>) => fxService.update(patch ?? {}));
-    handleShell('fx:preset', (id: string) => fxService.applyPreset(String(id)));
-    handleShell('fx:reset', () => fxService.reset());
-    onShell('fx:spectrum-enabled', (enabled: boolean) => {
-        spectrumWanted = !!enabled;
-        sendToContent('fx:spectrum-enabled', spectrumWanted);
-    });
+    handleApp('fx:update', (patch: Partial<FxState>) => fxService.update(patch ?? {}));
+    handleApp('fx:preset', (id: string) => fxService.applyPreset(String(id)));
+    handleApp('fx:reset', () => fxService.reset());
 
     // last.fm
-    handleShell('lastfm:connect', async () => {
-        if (!store.get('lastFmApiKey') || !store.get('lastFmSecret'))
+    handleApp('lastfm:connect', async () => {
+        if (!store.get('lastFmApiKey') || !store.get('lastFmSecret')) {
             return { ok: false, error: 'Enter your API key and secret first' };
+        }
         store.set('lastFmEnabled', true);
-        await lastFmService.authenticate();
-        return { ok: true };
+        const ok = await lastFmService.authenticate();
+        sendToApp('settings:changed', { key: 'lastFmConnected', value: ok });
+        return { ok };
     });
-    handleShell('lastfm:disconnect', () => {
+    handleApp('lastfm:disconnect', () => {
         store.set('lastFmSessionKey', '');
-        sendToShell('settings:changed', { key: 'lastFmConnected', value: false });
+        sendToApp('settings:changed', { key: 'lastFmConnected', value: false });
         return { ok: true };
     });
 
     // accounts
-    handleShell('accounts:get', () => ({
+    handleApp('accounts:get', () => ({
         accounts: store.get('accounts', [{ id: 'default', name: 'Main Account' }]),
         currentAccountId: store.get('currentAccountId', 'default'),
     }));
-    onShell('accounts:switch', (accountId: string) => {
+    onApp('accounts:rename-current', (name: string) => {
+        if (typeof name !== 'string' || !name.trim()) return;
+        const accounts = store.get('accounts') as { id: string; name: string }[];
+        const current = accounts.find((a) => a.id === store.get('currentAccountId', 'default'));
+        if (current && current.name !== name) {
+            current.name = name.slice(0, 80);
+            store.set('accounts', [...accounts]);
+        }
+    });
+    onApp('accounts:switch', (accountId: string) => {
         const accounts = store.get('accounts') as { id: string }[];
         if (!accounts.some((a) => a.id === accountId)) return;
         store.set('currentAccountId', accountId);
         relaunch();
     });
-    onShell('accounts:add', () => {
+    onApp('accounts:add', () => {
         const id = `acc_${Date.now()}`;
         store.set('accounts', [...store.get('accounts'), { id, name: 'New Account' }]);
         store.set('currentAccountId', id);
         relaunch();
     });
-    onShell('accounts:logout', async () => {
-        const currentId = store.get('currentAccountId', 'default');
-        await contentView?.webContents.session.clearStorageData();
-        if (currentId !== 'default') {
-            store.set(
-                'accounts',
-                (store.get('accounts') as { id: string }[]).filter((a) => a.id !== currentId),
-            );
-            store.set('currentAccountId', 'default');
-            relaunch();
-        } else {
-            contentView?.webContents.reload();
-        }
-    });
 
     // app
-    handleShell('app:info', () => ({
+    // instrumentals + local files
+    const id = (v: unknown) => {
+        if (typeof v !== 'string' || !/^[a-z0-9-]{8,64}$/i.test(v)) throw new Error('Bad id');
+        return v;
+    };
+    handleApp('sep:model-status', () => separator.modelStatus());
+    handleApp('sep:download-model', async () => {
+        await separator.downloadModel();
+        return true;
+    });
+    handleApp('sep:start', (req: { jobId: string; left: Float32Array; right: Float32Array; meta: unknown }) => {
+        separator.start(id(req?.jobId), req?.left, req?.right, sanitizeMeta(req?.meta));
+        return true;
+    });
+    handleApp('sep:cancel', (jobId: string) => separator.cancel(id(jobId)));
+    handleApp('sep:discard', (jobId: string) => separator.discard(id(jobId)));
+    handleApp('sep:keep', (jobId: string) => {
+        const job = separator.take(id(jobId));
+        if (!job) throw new Error('That instrumental is no longer available');
+        return library.add(job);
+    });
+    handleApp('local:list', () => library.list());
+    handleApp('local:remove', (itemId: string) => library.remove(id(itemId)));
+    handleApp('local:reveal', (itemId: string) => library.reveal(id(itemId)));
+    handleApp('local:export', (itemId: string) => library.exportCopy(id(itemId), mainWindow));
+
+    handleApp('app:info', () => ({
         version: app.getVersion(),
         electron: process.versions.electron,
         chrome: process.versions.chrome,
         devMode,
         shortcuts: shortcutService.getShortcuts(),
     }));
-    onShell('app:restart', relaunch);
-    handleShell('app:close-choice', (choice: { action?: string; remember?: boolean }) => {
+    onApp('app:restart', relaunch);
+    handleApp('app:open-external', async (url: string) => {
+        try {
+            const parsed = new URL(String(url));
+            if (parsed.protocol !== 'https:') return false;
+            await shell.openExternal(parsed.toString());
+            return true;
+        } catch {
+            return false;
+        }
+    });
+    handleApp('app:close-choice', (choice: { action?: string; remember?: boolean }) => {
         const action = choice?.action === 'tray' ? 'tray' : choice?.action === 'quit' ? 'quit' : null;
         if (!action) return false;
         if (choice.remember) {
             store.set('closeAction', action);
-            sendToShell('settings:changed', { key: 'closeAction', value: action });
+            sendToApp('settings:changed', { key: 'closeAction', value: action });
         }
         if (action === 'tray') {
             setupTray();
@@ -702,124 +680,39 @@ function registerShellIpc(): void {
         }
         return true;
     });
-    handleShell('app:open-external', async (url: string) => {
-        try {
-            const parsed = new URL(String(url));
-            if (parsed.protocol !== 'https:') return false;
-            await shell.openExternal(parsed.toString());
-            return true;
-        } catch {
-            return false;
-        }
-    });
-    handleShell('app:open-folder', async (which: string) => {
-        const target =
-            which === 'themes'
-                ? themeService.getThemesPath()
-                : which === 'plugins'
-                  ? pluginService.getPluginsPath()
-                  : null;
-        return target ? shell.openPath(target) : 'Invalid folder';
-    });
-    handleShell('themes:list', () => ({
-        themes: themeService.getAvailableThemes().map((t) => ({ name: t.name, metadata: t.metadata })),
-        current: store.get('customTheme', 'none') || 'none',
-    }));
-    handleShell('themes:refresh', () => {
-        themeService.refreshThemes();
-        return themeService.getAvailableThemes().map((t) => ({ name: t.name, metadata: t.metadata }));
-    });
-    handleShell('plugins:list', () =>
-        pluginService.getPlugins().map((p) => ({ id: p.id, metadata: p.metadata, enabled: p.enabled })),
-    );
-    handleShell('plugins:set-enabled', (id: string, enabled: boolean) => pluginService.setPluginEnabled(id, !!enabled));
-    handleShell('plugins:refresh', () => {
-        pluginService.refreshPlugins();
-        return pluginService.getPlugins().map((p) => ({ id: p.id, metadata: p.metadata, enabled: p.enabled }));
-    });
 }
 
-function registerContentIpc(): void {
-    ipcMain.on('fx:initial-state', (event) => {
-        event.returnValue = fxService.getState();
-    });
-    ipcMain.on('fx:engine-status', (event, status) => {
-        if (contentView && event.sender.id === contentView.webContents.id) fxService.setEngineStatus(status);
-    });
-    ipcMain.on('fx:spectrum', (event, bands: unknown) => {
-        if (!spectrumWanted || !contentView || event.sender.id !== contentView.webContents.id) return;
-        if (bands !== null && !(Array.isArray(bands) && bands.length <= 128)) return;
-        sendToShell('fx:spectrum', bands);
-    });
+let challengeDismissedAt = 0;
 
-    ipcMain.on('soundcloud:track-update', async (event, payload: unknown) => {
-        if (!isTrustedSoundCloudSender(event)) return;
-        const update = validateTrackUpdatePayload(payload);
-        if (!update) return;
-
-        const { data: track, reason } = update;
-        lastTrackInfo = track;
-
-        presenceService.updatePresence(track);
-        sendToShell('track:update', track);
-        if (reason === 'heartbeat') return;
-
-        pluginService.notifyTrackChange(track as unknown as Record<string, unknown>);
-        thumbarService.updateThumbarButtons(mainWindow, track.isPlaying, track.isLiked, contentView);
-
-        if (track.title && track.author && track.duration) {
-            await Promise.allSettled([
-                lastFmService.updateTrackInfo(
-                    { title: track.title, author: track.author, duration: track.duration, elapsed: track.elapsed },
-                    track.isPlaying,
-                ),
-                webhookService.updateTrackInfo(
-                    {
-                        title: track.title,
-                        author: track.author,
-                        duration: track.duration,
-                        url: track.url,
-                        artwork: track.artwork,
-                        elapsed: track.elapsed,
-                    },
-                    track.isPlaying,
-                ),
-            ]);
-        }
-    });
+/**
+ * Opens SoundCloud's bot check in its own window. It opens by itself when a request gets
+ * blocked, unless it was just closed unsolved; the UI's "Show the check" always opens it.
+ * Once passed, the bridge reloads and the UI retries whatever failed.
+ */
+async function showChallenge(userAsked = false): Promise<boolean> {
+    if (!userAsked && !challenge.isOpen() && Date.now() - challengeDismissedAt < 60_000) return false;
+    const solved = await challenge.open(bridge.lastChallenge);
+    await bridge.reset();
+    if (solved) sendToApp('sc:verified');
+    else challengeDismissedAt = Date.now();
+    return solved;
 }
 
 // ---------------------------------------------------------------- shortcuts
 
 function registerShortcuts(): void {
-    const nav = () => contentView?.webContents.navigationHistory;
-    shortcutService.register('openSettings', 'F1', 'Open settings', () => sendToShell('ui:toggle-settings'));
-    shortcutService.register('toggleFx', 'CommandOrControl+E', 'Toggle audio effects panel', () =>
-        sendToShell('ui:toggle-fx'),
-    );
-    shortcutService.register('focusSearch', 'CommandOrControl+L', 'Focus search', () => {
-        mainWindow?.webContents.focus();
-        sendToShell('ui:focus-search');
-    });
-    shortcutService.register('goBack', 'Alt+ArrowLeft', 'Go back', () => nav()?.canGoBack() && nav()?.goBack());
-    shortcutService.register(
-        'goForward',
-        'Alt+ArrowRight',
-        'Go forward',
-        () => nav()?.canGoForward() && nav()?.goForward(),
-    );
-    shortcutService.register('refresh', 'CommandOrControl+R', 'Reload SoundCloud', () =>
-        contentView?.webContents.reload(),
-    );
-    shortcutService.register('refreshF5', 'F5', 'Reload SoundCloud', () => contentView?.webContents.reload());
+    shortcutService.register('openSettings', 'F1', 'Settings', () => sendToApp('ui', 'settings'));
+    shortcutService.register('toggleFx', 'CommandOrControl+E', 'Effects panel', () => sendToApp('ui', 'effects'));
+    shortcutService.register('toggleQueue', 'CommandOrControl+J', 'Queue', () => sendToApp('ui', 'queue'));
+    shortcutService.register('focusSearch', 'CommandOrControl+L', 'Search', () => sendToApp('ui', 'search'));
+    shortcutService.register('focusSearchK', 'CommandOrControl+K', 'Search', () => sendToApp('ui', 'search'));
+    shortcutService.register('goBack', 'Alt+ArrowLeft', 'Go back', () => sendToApp('ui', 'back'));
+    shortcutService.register('goForward', 'Alt+ArrowRight', 'Go forward', () => sendToApp('ui', 'forward'));
     shortcutService.register('zoomIn', 'CommandOrControl+=', 'Zoom in', () => stepZoom(0.1));
     shortcutService.register('zoomOut', 'CommandOrControl+-', 'Zoom out', () => stepZoom(-0.1));
     shortcutService.register('zoomReset', 'CommandOrControl+0', 'Reset zoom', () => setSetting('uiScale', 1));
     if (devMode) {
-        shortcutService.register('devTools', 'F12', 'Developer tools (SoundCloud)', () =>
-            contentView?.webContents.openDevTools({ mode: 'detach' }),
-        );
-        shortcutService.register('devToolsShell', 'Shift+F12', 'Developer tools (shell)', () =>
+        shortcutService.register('devTools', 'F12', 'Developer tools', () =>
             mainWindow?.webContents.openDevTools({ mode: 'detach' }),
         );
     }
@@ -827,7 +720,7 @@ function registerShortcuts(): void {
 
 function stepZoom(delta: number): void {
     const current = Number(store.get('uiScale', 1)) || 1;
-    setSetting('uiScale', Math.round(Math.min(2, Math.max(0.5, current + delta)) * 100) / 100);
+    setSetting('uiScale', Math.round(Math.min(1.6, Math.max(0.7, current + delta)) * 100) / 100);
 }
 
 function relaunch(): void {
@@ -839,34 +732,41 @@ function relaunch(): void {
 // ---------------------------------------------------------------- window
 
 async function createWindow(): Promise<void> {
-    const windowState = windowStateManager({ defaultWidth: 1360, defaultHeight: 860 });
-    const palette = shellPalette();
+    const windowState = windowStateManager({ defaultWidth: 1400, defaultHeight: 900 });
+    const p = palette();
 
     mainWindow = new BrowserWindow({
         x: windowState.x,
         y: windowState.y,
         width: windowState.width,
         height: windowState.height,
-        minWidth: 960,
-        minHeight: 620,
+        minWidth: 980,
+        minHeight: 640,
         show: false,
         title: 'SoundCloud Client',
         icon: path.join(RESOURCES_PATH, 'icons', 'soundcloud-win.ico'),
         titleBarStyle: 'hidden',
-        titleBarOverlay: { color: palette.background, symbolColor: palette.symbol, height: TITLEBAR_HEIGHT },
-        backgroundColor: palette.background,
+        titleBarOverlay: { color: p.background, symbolColor: p.symbol, height: TITLEBAR_HEIGHT },
+        backgroundColor: p.background,
         webPreferences: {
-            preload: path.join(__dirname, 'shell', 'preload.js'),
+            preload: path.join(__dirname, 'preload', 'app.js'),
             contextIsolation: true,
             sandbox: true,
             nodeIntegration: false,
             devTools: devMode,
             spellcheck: false,
+            backgroundThrottling: false,
+            autoplayPolicy: 'no-user-gesture-required',
         },
     });
     windowState.manage(mainWindow);
-    mainWindow.webContents.on('will-navigate', (e) => e.preventDefault());
-    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    mainWindow.webContents.on('will-navigate', (e, url) => {
+        if (!url.startsWith('app://client/')) e.preventDefault();
+    });
+    mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+        if (/^https:\/\//.test(url)) shell.openExternal(url).catch(() => {});
+        return { action: 'deny' };
+    });
 
     mainWindow.on('close', (event) => {
         if (isQuitting) return;
@@ -877,12 +777,10 @@ async function createWindow(): Promise<void> {
             setupTray();
             mainWindow?.hide();
         } else {
-            // first close: ask, and the shell can remember the answer
             showWindow();
-            sendToShell('ui:close-prompt');
+            sendToApp('ui', 'close-prompt');
         }
     });
-    // never block a Windows logoff/shutdown with the close prompt
     mainWindow.on('session-end', () => {
         isQuitting = true;
     });
@@ -893,113 +791,16 @@ async function createWindow(): Promise<void> {
         mainWindow = null;
     });
     mainWindow.once('ready-to-show', () => mainWindow?.show());
-
-    // --- SoundCloud view
-    const accountId = store.get('currentAccountId', 'default');
-    const partition = accountId === 'default' ? undefined : `persist:sc_${accountId}`;
-    const contentSession = partition ? electronSession.fromPartition(partition) : electronSession.defaultSession;
-    configureSession(contentSession);
-
-    contentView = new WebContentsView({
-        webPreferences: {
-            ...(partition ? { partition } : {}),
-            preload: path.join(__dirname, 'content', 'preload.js'),
-            contextIsolation: true,
-            sandbox: false,
-            nodeIntegration: false,
-            devTools: devMode,
-            spellcheck: false,
-            backgroundThrottling: false,
-        },
+    mainWindow.webContents.on('did-finish-load', () => {
+        mainWindow?.webContents.setZoomFactor(Number(store.get('uiScale', 1)) || 1);
     });
-    contentView.setBorderRadius(18);
-    contentView.setVisible(false);
-    contentView.setBackgroundColor(isDarkTheme ? '#0c0c0d' : '#ffffff');
-    mainWindow.contentView.addChildView(contentView);
-    const contents = contentView.webContents;
-    contents.setUserAgent(USER_AGENT);
-
-    // --- services that need the view
-    lastFmService = new LastFmService(contentView, store);
-    pluginService.setContentView(contentView);
-    shortcutService.attachToWebContents(contents);
+    mainWindow.webContents.on('render-process-gone', (_e, details) => {
+        console.error('Renderer gone:', details.reason);
+        setTimeout(() => mainWindow?.webContents.reload(), 500);
+    });
     shortcutService.attachToWebContents(mainWindow.webContents);
-    proxyService = new ProxyService(contents.session, store, queueToastNotification);
 
-    // external links open in the browser, SoundCloud popups stay in-app
-    contents.setWindowOpenHandler(({ url }) => {
-        const internal = soundcloudUrl(url);
-        if (internal) {
-            navigateInApp(internal);
-        } else if (/^https:\/\//.test(url)) {
-            shell.openExternal(url);
-        }
-        return { action: 'deny' };
-    });
-
-    const sendNavState = () => sendToShell('nav:state', navState());
-    contents.on('did-navigate', sendNavState);
-    contents.on('did-navigate-in-page', sendNavState);
-    contents.on('did-start-loading', sendNavState);
-    contents.on('did-stop-loading', sendNavState);
-    contents.on('did-fail-load', sendNavState);
-    contents.on('dom-ready', () => {
-        refreshContentStyle();
-        contents.setZoomFactor(Number(store.get('uiScale', 1)) || 1);
-        sendToContent('fx:state', fxService.getState());
-        sendToContent('fx:spectrum-enabled', spectrumWanted);
-    });
-    contents.on('did-finish-load', async () => {
-        try {
-            const lang = await contents.executeJavaScript(`document.documentElement.getAttribute('lang') || 'en'`);
-            translationService.setLanguage(lang);
-            await contents.executeJavaScript(audioMonitorScript);
-            pluginService.injectAllContentScripts();
-            await lastFmService.authenticate();
-        } catch (error) {
-            console.error('Post-load setup failed:', error);
-        }
-    });
-    contents.on('render-process-gone', (_e, details) => {
-        console.error('SoundCloud renderer gone:', details.reason);
-        queueToastNotification('SoundCloud crashed, reloading…', 'error');
-        setTimeout(() => contents.reload(), 800);
-    });
-
-    await mainWindow.loadFile(path.join(__dirname, 'shell', 'index.html'));
-
-    adBlockerSession = contentSession;
-    if (store.get('adBlocker')) await setAdBlocker(true);
-    await proxyService.apply();
-
-    const startPage = soundcloudUrl(String(store.get('startPage', '/discover'))) ?? `${SOUNDCLOUD_ORIGIN}/discover`;
-    contents.loadURL(startPage).catch((err) => console.error('Initial load failed:', err?.message));
-}
-
-function startAccountPoller(): void {
-    setInterval(async () => {
-        if (!contentView) return;
-        try {
-            const username = await contentView.webContents.executeJavaScript(`
-                (() => {
-                    const el = document.querySelector('.header__userNav [data-menu-name="profile"]') ||
-                               document.querySelector('.header__userNavUsernameButton');
-                    return el && el.href ? el.href.split('/').filter(Boolean).pop() : null;
-                })()
-            `);
-            if (typeof username !== 'string' || !username.trim()) return;
-            const accounts = store.get('accounts') as { id: string; name: string }[];
-            const current = store.get('currentAccountId', 'default');
-            const account = accounts.find((a) => a.id === current);
-            if (account && account.name !== username) {
-                account.name = username;
-                store.set('accounts', [...accounts]);
-                sendToShell('accounts:updated');
-            }
-        } catch {
-            /* page mid-navigation */
-        }
-    }, 8000);
+    await mainWindow.loadURL('app://client/index.html');
 }
 
 // ---------------------------------------------------------------- boot
@@ -1013,38 +814,65 @@ async function init(): Promise<void> {
 
     Menu.setApplicationMenu(null);
 
+    const accountId = store.get('currentAccountId', 'default');
+    const appSession = electronSession.defaultSession;
+    const scSession = accountId === 'default' ? appSession : electronSession.fromPartition(`persist:sc_${accountId}`);
+    configureSession(appSession, true);
+    if (scSession !== appSession) configureSession(scSession, false);
+    registerAppProtocol(appSession);
+
     translationService = new TranslationService();
-    themeService = new ThemeService(store);
-    pluginService = new PluginService(store);
     webhookService = new WebhookService(store);
-    thumbarService = new ThumbarService(translationService);
     shortcutService = new ShortcutService();
     fxService = new FxService(store);
     presenceService = new PresenceService(store, translationService);
+    lastFmService = new LastFmService(() => mainWindow, store);
+    thumbarService = new ThumbarService(translationService, RESOURCES_PATH, sendCommand);
+    proxyService = new ProxyService(
+        scSession === appSession ? [appSession] : [appSession, scSession],
+        store,
+        queueToastNotification,
+    );
+    bridge = new ScBridge(scSession, USER_AGENT);
+    auth = new AuthService(bridge, () => mainWindow, USER_AGENT);
+    telemetry = new TelemetryService(bridge);
+    challenge = new ChallengeWindow(scSession, USER_AGENT, () => mainWindow);
+    separator = new SeparatorService();
+    library = new LocalLibrary();
 
-    registerShellIpc();
-    registerContentIpc();
+    registerIpc();
     registerShortcuts();
 
-    presenceService.on('status', (status) => sendToShell('presence:status', status));
+    presenceService.on('status', (status) => sendToApp('presence:status', status));
     fxService.on('state', (state: FxState) => {
-        sendToContent('fx:state', state);
-        sendToShell('fx:state', { state, activePreset: fxService.matchPreset() });
+        sendToApp('fx:state', { state, activePreset: fxService.matchPreset() });
         presenceService.setPlaybackRate(fxService.effectiveRate());
         presenceService.setEffectsLabel(effectsLabel());
     });
-    fxService.on('engine-status', (status) => sendToShell('fx:engine-status', status));
-    themeService.onCustomThemeUpdated(() => refreshContentStyle());
+    auth.on('changed', (loggedIn: boolean) => sendToApp('session:changed', { loggedIn }));
+    bridge.on('blocked', () => {
+        sendToApp('sc:blocked');
+        showChallenge().catch(() => {});
+    });
+    separator.on('model-progress', (p) => sendToApp('sep:model-progress', p));
+    separator.on('progress', (p) => sendToApp('sep:progress', p));
+    separator.on('done', (p) => sendToApp('sep:done', p));
+    separator.on('error', (p) => sendToApp('sep:error', p));
+    library.on('changed', () => sendToApp('local:changed'));
+    bridge.on('unauthorized', () => sendToApp('session:changed', { loggedIn: false, expired: true }));
 
     presenceService.setPlaybackRate(fxService.effectiveRate());
     presenceService.setEffectsLabel(effectsLabel());
     presenceService.start();
+    await proxyService.apply();
+
+    // warm the bridge and client config while the UI boots
+    bridge.getConfig().catch((e) => console.warn('SoundCloud config:', e?.message));
 
     await createWindow();
 
     syncTray();
     setupUpdater();
-    startAccountPoller();
 }
 
 app.on('ready', init);
@@ -1060,8 +888,11 @@ app.on('window-all-closed', () => app.quit());
 
 app.on('before-quit', () => {
     isQuitting = true;
+    fxService?.flush();
     shortcutService?.destroy();
     destroyTray();
+    bridge?.destroy();
+    separator?.destroy();
     presenceService?.destroy().catch(() => {});
 });
 

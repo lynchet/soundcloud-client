@@ -1,4 +1,4 @@
-import type { WebContentsView } from 'electron';
+import { BrowserWindow } from 'electron';
 import type ElectronStore from 'electron-store';
 import * as crypto from 'crypto';
 import fetch from 'cross-fetch';
@@ -47,14 +47,14 @@ function generateApiSignature(params: Record<string, string>, secret: string): s
 
 export class LastFmService {
     private isAuthenticating: boolean = false;
-    private readonly window: WebContentsView;
+    private readonly getParent: () => BrowserWindow | null;
     private readonly store: ElectronStore;
     private currentScrobbleState: ScrobbleState | null = null;
     private pauseStartTime: number = 0;
     private loopWatchdog: NodeJS.Timeout | null = null;
 
-    constructor(window: WebContentsView, store: ElectronStore) {
-        this.window = window;
+    constructor(getParent: () => BrowserWindow | null, store: ElectronStore) {
+        this.getParent = getParent;
         this.store = store;
     }
 
@@ -104,44 +104,51 @@ export class LastFmService {
         this.store.set('lastFmSessionKey', data.session.key);
     }
 
-    public async authenticate(): Promise<void> {
-        if (this.isAuthenticating) return; // prevent multiple auth attempts
+    /** Opens Last.fm's authorize page in its own window and stores the session key. */
+    public async authenticate(): Promise<boolean> {
+        if (this.isAuthenticating) return false;
 
-        const apikey = this.store.get('lastFmApiKey');
-        const secret = this.store.get('lastFmSecret');
+        const apikey = this.store.get('lastFmApiKey') as string;
+        const secret = this.store.get('lastFmSecret') as string;
+        if (!apikey || !secret) return false;
+        if (this.store.get('lastFmSessionKey')) return true;
 
-        if (!this.store.get('lastFmEnabled') || !apikey || !secret || this.store.get('lastFmSessionKey')) return;
-        if (!this.window.webContents.getURL().startsWith('https://soundcloud.com/')) return;
+        this.isAuthenticating = true;
+        const callback = 'https://soundcloud.com/discover';
+        const parent = this.getParent();
+        const win = new BrowserWindow({
+            width: 520,
+            height: 720,
+            parent: parent ?? undefined,
+            title: 'Connect Last.fm',
+            autoHideMenuBar: true,
+            webPreferences: { partition: 'lastfm-auth', sandbox: true, contextIsolation: true },
+        });
 
-        this.isAuthenticating = true; // lock auth process
-
-        const contents = this.window.webContents;
-        const onRedirect = async (_: Electron.Event, url: string) => {
-            let token: string | null = null;
-            try {
-                token = new URL(url).searchParams.get('token');
-            } catch {
-                return;
-            }
-            if (!token) return;
-            contents.off('will-redirect', onRedirect);
-            this.isAuthenticating = false;
-            await this.getLastFmSession(apikey as string, token);
-            contents.loadURL('https://soundcloud.com/discover');
-        };
-        contents.on('will-redirect', onRedirect);
-
-        // drop the lock if the user navigates away without finishing
-        setTimeout(
-            () => {
-                contents.off('will-redirect', onRedirect);
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            const done = (ok: boolean) => {
+                if (settled) return;
+                settled = true;
                 this.isAuthenticating = false;
-            },
-            10 * 60 * 1000,
-        );
-
-        const authUrl = `https://www.last.fm/api/auth/?api_key=${apikey}&cb=https://soundcloud.com/discover`;
-        await contents.loadURL(authUrl).catch(() => {});
+                if (!win.isDestroyed()) win.close();
+                resolve(ok);
+            };
+            const check = async (event: Electron.Event, url: string) => {
+                if (!url.startsWith(callback)) return;
+                event.preventDefault();
+                const token = new URL(url).searchParams.get('token');
+                if (!token) return done(false);
+                await this.getLastFmSession(apikey, token);
+                done(!!this.store.get('lastFmSessionKey'));
+            };
+            win.webContents.on('will-redirect', check);
+            win.webContents.on('will-navigate', check);
+            win.on('closed', () => done(false));
+            win.loadURL(`https://www.last.fm/api/auth/?api_key=${encodeURIComponent(apikey)}&cb=${callback}`).catch(
+                () => done(false),
+            );
+        });
     }
 
     private async scrobbleTrack(artist: string, track: string, timestamp: number): Promise<void> {
@@ -276,6 +283,5 @@ export class LastFmService {
         this.store.delete('lastFmApiKey');
         this.store.delete('lastFmSecret');
         this.store.delete('lastFmSessionKey');
-        this.window.webContents.reload();
     }
 }

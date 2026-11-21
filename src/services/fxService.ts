@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events';
 import type ElectronStore = require('electron-store');
-import { FX_DEFAULTS, FX_PRESETS, sanitizeFxState, type FxEngineStatus, type FxState } from '../content/fxTypes';
+import { FX_DEFAULTS, FX_PRESETS, sanitizeFxState, type FxEngineStatus, type FxState } from '../shared/fxTypes';
 
 /**
  * Owns the audio-effects state. The in-page engine and the shell panel are both
@@ -77,6 +77,14 @@ export class FxService extends EventEmitter {
             reason: typeof status.reason === 'string' ? status.reason.slice(0, 120) : undefined,
         };
         this.emit('engine-status', this.getEngineStatus());
+    }
+
+    /** Writes a pending save immediately (on quit). */
+    public flush(): void {
+        if (!this.saveTimer) return;
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+        this.store.set('fx', this.state);
     }
 
     private commit(): void {

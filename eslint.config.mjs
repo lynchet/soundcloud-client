@@ -39,11 +39,17 @@ export default defineConfig([
         },
     },
     {
-        // the shell renderer is a plain browser script
-        files: ['src/shell/**/*.js'],
+        // the renderer runs in the browser
+        files: ['src/app/**/*.{ts,tsx}'],
+        languageOptions: {
+            globals: { ...globals.browser },
+        },
+    },
+    {
+        // AudioWorklet scope; its globals are declared in the file
+        files: ['src/app/pitch-worklet.js'],
         languageOptions: {
             sourceType: 'script',
-            globals: { ...globals.browser, shell: 'readonly' },
         },
     },
 ]);

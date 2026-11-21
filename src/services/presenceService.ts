@@ -90,6 +90,9 @@ export class PresenceService extends EventEmitter {
     private sending = false;
 
     private lastTrack: TrackInfo | null = null;
+    /** when lastTrack arrived and the rate it was playing at, to extrapolate its position */
+    private lastTrackAt = 0;
+    private lastTrackRate = 1;
     private playbackRate = 1;
     private effectsLabel: string | null = null;
 
@@ -134,13 +137,23 @@ export class PresenceService extends EventEmitter {
         if (!isFinite(rate) || rate <= 0) rate = 1;
         if (Math.abs(rate - this.playbackRate) < 0.001) return;
         this.playbackRate = rate;
-        if (this.lastTrack) this.updatePresence(this.lastTrack);
+        this.rebuild();
     }
 
     public setEffectsLabel(label: string | null): void {
         if (label === this.effectsLabel) return;
         this.effectsLabel = label;
-        if (this.lastTrack) this.updatePresence(this.lastTrack);
+        this.rebuild();
+    }
+
+    /** Re-derives the activity from the last track, moving its position forward to now. */
+    private rebuild(): void {
+        const track = this.lastTrack;
+        if (!track) return;
+        if (!track.isPlaying) return this.updatePresence(track);
+        const elapsed =
+            Math.max(0, parseTimeToMs(track.elapsed)) + (Date.now() - this.lastTrackAt) * this.lastTrackRate;
+        this.updatePresence({ ...track, elapsed: (elapsed / 1000).toFixed(3) });
     }
 
     /** Re-derive the activity from the last track (e.g. after a display setting changed). */
@@ -152,6 +165,8 @@ export class PresenceService extends EventEmitter {
 
     public updatePresence(track: TrackInfo): void {
         this.lastTrack = track;
+        this.lastTrackAt = Date.now();
+        this.lastTrackRate = this.playbackRate;
 
         if (!this.isEnabled()) {
             this.desired = null;

@@ -1,20 +1,20 @@
-import { BrowserWindow, nativeImage, type NativeImage, type WebContentsView } from 'electron';
+import { BrowserWindow, nativeImage, type NativeImage } from 'electron';
 import * as path from 'path';
 import { TranslationService } from './translationService';
-import { RESOURCES_PATH } from '../main';
 
 export class ThumbarService {
-    private translationService: TranslationService;
     private icons: Record<string, NativeImage> | null = null;
     private lastKey = '';
 
-    constructor(translationService: TranslationService) {
-        this.translationService = translationService;
-    }
+    constructor(
+        private translationService: TranslationService,
+        private resourcesPath: string,
+        private send: (command: string) => void,
+    ) {}
 
     private icon(name: string): NativeImage {
         if (!this.icons) {
-            const load = (file: string) => nativeImage.createFromPath(path.join(RESOURCES_PATH, 'icons', file));
+            const load = (file: string) => nativeImage.createFromPath(path.join(this.resourcesPath, 'icons', file));
             this.icons = {
                 backward: load('backward.ico'),
                 forward: load('forward.ico'),
@@ -27,37 +27,32 @@ export class ThumbarService {
         return this.icons[name];
     }
 
-    public updateThumbarButtons(
-        win: BrowserWindow | null,
-        isPlaying: boolean,
-        isLiked: boolean,
-        view: WebContentsView | null,
-    ): void {
-        if (!win || win.isDestroyed() || !view) return;
-        const key = `${isPlaying}|${isLiked}`;
+    public update(win: BrowserWindow | null, isPlaying: boolean, isLiked: boolean, hasTrack: boolean): void {
+        if (!win || win.isDestroyed()) return;
+        const key = `${isPlaying}|${isLiked}|${hasTrack}`;
         if (key === this.lastKey) return;
         this.lastKey = key;
 
+        if (!hasTrack) {
+            win.setThumbarButtons([]);
+            return;
+        }
+
         const t = (k: Parameters<TranslationService['translate']>[0]) => this.translationService.translate(k);
-        const click = (selector: string) => () => {
-            view.webContents
-                .executeJavaScript(`document.querySelector(${JSON.stringify(selector)})?.click();`)
-                .catch(() => {});
-        };
 
         win.setThumbarButtons([
             {
                 tooltip: isLiked ? t('unlike') : t('like'),
                 icon: this.icon(isLiked ? 'unlike' : 'like'),
-                click: click('.playbackSoundBadge__like'),
+                click: () => this.send('like'),
             },
-            { tooltip: t('previous'), icon: this.icon('backward'), click: click('.skipControl__previous') },
+            { tooltip: t('previous'), icon: this.icon('backward'), click: () => this.send('prev') },
             {
                 tooltip: isPlaying ? t('pause') : t('play'),
                 icon: this.icon(isPlaying ? 'pause' : 'play'),
-                click: click('.playControl'),
+                click: () => this.send('toggle'),
             },
-            { tooltip: t('next'), icon: this.icon('forward'), click: click('.skipControl__next') },
+            { tooltip: t('next'), icon: this.icon('forward'), click: () => this.send('next') },
         ]);
     }
 }
