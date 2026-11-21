@@ -2,7 +2,7 @@ import { computed, signal } from '@preact/signals';
 import { native } from './native';
 import * as api from './sc/api';
 import type { SCTrack } from './sc/types';
-import { setting, toast } from './state';
+import { saveSetting, setting, toast } from './state';
 import { navigate } from './router';
 import { player, type QueueContext } from './player/player';
 
@@ -114,12 +114,24 @@ export interface Job {
     /** when separation started, for the time-left estimate */
     separatingAt?: number;
     message?: string;
+    /** which vocal remover is working on it */
+    model?: ModelId;
     result?: { url: string; peaks: number[]; durationMs: number; seconds: number };
 }
 
+/** best: Mel-Band RoFormer, cleaner and slower. fast: MDX-Net. */
+export type ModelId = 'best' | 'fast';
+export const chosenModel = (): ModelId => (setting<string>('instrumentalModel', 'best') === 'fast' ? 'fast' : 'best');
+
+export type ModelChoice = 'download' | 'fast' | 'no';
 export const jobs = signal<Job[]>([]);
-/** a pending "download the model?" question */
-export const modelQuestion = signal<{ bytes: number; answer: (ok: boolean) => void } | null>(null);
+/** a pending "download the model?" question; fastReady offers the installed fast one instead */
+export const modelQuestion = signal<{
+    model: ModelId;
+    bytes: number;
+    fastReady: boolean;
+    answer: (choice: ModelChoice) => void;
+} | null>(null);
 /** job ids waiting for "add to Local files?"; the first one is on screen */
 export const readyQueue = signal<string[]>([]);
 
@@ -132,8 +144,9 @@ const drop = (id: string) => {
 };
 export const jobById = (id: string) => jobs.value.find((j) => j.id === id) ?? null;
 
-native.on('sep:model-progress', ({ received, total }: { received: number; total: number }) => {
-    for (const j of jobs.value) if (j.stage === 'model') patch(j.id, { progress: received / total });
+native.on('sep:model-progress', ({ model, received, total }: { model: ModelId; received: number; total: number }) => {
+    for (const j of jobs.value)
+        if (j.stage === 'model' && j.model === model) patch(j.id, { progress: received / total });
 });
 native.on(
     'sep:progress',
@@ -169,16 +182,25 @@ function newJobId(): string {
     return `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** Asks once before the one-time model download. */
-async function ensureModel(jobId: string): Promise<boolean> {
-    const status = await native.invoke<{ installed: boolean; bytes: number }>('sep:model-status');
-    if (status.installed) return true;
-    const ok = await new Promise<boolean>((answer) => (modelQuestion.value = { bytes: status.bytes, answer }));
+type ModelStatus = { installed: boolean; bytes: number };
+
+/** Asks once before a model's one-time download. Returns the model to use, or null to stop. */
+async function ensureModel(jobId: string, model: ModelId): Promise<ModelId | null> {
+    const status = await native.invoke<ModelStatus>('sep:model-status', model);
+    if (status.installed) return model;
+    const fastReady = model === 'best' && (await native.invoke<ModelStatus>('sep:model-status', 'fast')).installed;
+    const choice = await new Promise<ModelChoice>(
+        (answer) => (modelQuestion.value = { model, bytes: status.bytes, fastReady, answer }),
+    );
     modelQuestion.value = null;
-    if (!ok) return false;
-    patch(jobId, { stage: 'model', progress: 0 });
-    await native.invoke('sep:download-model');
-    return true;
+    if (choice === 'no') return null;
+    if (choice === 'fast') {
+        saveSetting('instrumentalModel', 'fast').catch(() => {});
+        return 'fast';
+    }
+    patch(jobId, { stage: 'model', progress: 0, model });
+    await native.invoke('sep:download-model', model);
+    return model;
 }
 
 /** Downloads the full stream and decodes it to 44.1 kHz stereo, the rate the model expects. */
@@ -233,14 +255,16 @@ export async function makeInstrumental(track: SCTrack): Promise<void> {
     const id = newJobId();
     jobs.value = [...jobs.value, { id, track, stage: 'fetching', progress: 0, startedAt: Date.now() }];
     try {
-        if (!(await ensureModel(id))) return drop(id);
+        const model = await ensureModel(id, chosenModel());
+        if (!model) return drop(id);
         if (!jobById(id)) return;
-        patch(id, { stage: 'fetching', progress: 0 });
+        patch(id, { stage: 'fetching', progress: 0, model });
         const { left, right } = await decodeTrack(track);
         if (!jobById(id)) return;
         patch(id, { stage: 'separating', progress: 0 });
         await native.invoke('sep:start', {
             jobId: id,
+            model,
             left,
             right,
             meta: {

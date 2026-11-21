@@ -27,7 +27,7 @@ import { ShortcutService } from './services/shortcutService';
 import { FxService } from './services/fxService';
 import { ScBridge, BridgeError, BLOCKED, type ScRequest } from './services/scBridge';
 import { ChallengeWindow } from './services/challengeWindow';
-import { SeparatorService, sanitizeMeta } from './services/separatorService';
+import { SeparatorService, isModelId, sanitizeMeta, type ModelId } from './services/separatorService';
 import { LocalLibrary } from './services/localLibrary';
 import { AuthService } from './services/authService';
 import { TelemetryService, type AudioEventInput } from './services/telemetryService';
@@ -73,6 +73,7 @@ const store = new Store({
         fxRemember: true,
         fxSpectrum: true,
         instrumentalAutoAdd: false,
+        instrumentalModel: 'best',
         glow: true,
         autoplay: true,
         volume: 0.8,
@@ -355,6 +356,7 @@ const SETTINGS_SCHEMA: Record<string, SettingType> = {
     fxRemember: 'boolean',
     fxSpectrum: 'boolean',
     instrumentalAutoAdd: 'boolean',
+    instrumentalModel: 'string',
     glow: 'boolean',
     autoplay: 'boolean',
     volume: 'number',
@@ -625,15 +627,22 @@ function registerIpc(): void {
         if (typeof v !== 'string' || !/^[a-z0-9-]{8,64}$/i.test(v)) throw new Error('Bad id');
         return v;
     };
-    handleApp('sep:model-status', () => separator.modelStatus());
-    handleApp('sep:download-model', async () => {
-        await separator.downloadModel();
+    const modelId = (v: unknown): ModelId => {
+        if (!isModelId(v)) throw new Error('Bad model');
+        return v;
+    };
+    handleApp('sep:model-status', (model: unknown) => separator.modelStatus(modelId(model)));
+    handleApp('sep:download-model', async (model: unknown) => {
+        await separator.downloadModel(modelId(model));
         return true;
     });
-    handleApp('sep:start', (req: { jobId: string; left: Float32Array; right: Float32Array; meta: unknown }) => {
-        separator.start(id(req?.jobId), req?.left, req?.right, sanitizeMeta(req?.meta));
-        return true;
-    });
+    handleApp(
+        'sep:start',
+        (req: { jobId: string; left: Float32Array; right: Float32Array; meta: unknown; model: unknown }) => {
+            separator.start(id(req?.jobId), req?.left, req?.right, sanitizeMeta(req?.meta), modelId(req?.model));
+            return true;
+        },
+    );
     handleApp('sep:cancel', (jobId: string) => separator.cancel(id(jobId)));
     handleApp('sep:discard', (jobId: string) => separator.discard(id(jobId)));
     handleApp('sep:keep', (jobId: string) => {

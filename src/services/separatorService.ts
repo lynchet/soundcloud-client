@@ -3,15 +3,39 @@ import { EventEmitter } from 'events';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import type { WorkerEvent } from './separator/worker';
+import type { ModelKind, WorkerEvent } from './separator/worker';
 
-/** UVR-MDX-NET Inst HQ 5, verified by UVR's own model hash (md5 of the last 10 MB). */
-const MODEL = {
-    file: 'UVR-MDX-NET-Inst_HQ_5.onnx',
-    url: 'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_5.onnx',
-    bytes: 59_074_342,
-    tailHash: 'cb790d0c913647ced70fc6b38f5bea1a',
+export type ModelId = 'best' | 'fast';
+
+interface ModelInfo {
+    kind: ModelKind;
+    file: string;
+    url: string;
+    bytes: number;
+    sha256: string;
+}
+
+/** Downloaded on first use and checked against a pinned SHA-256 before it's used. */
+const MODELS: Record<ModelId, ModelInfo> = {
+    // Kim's Mel-Band RoFormer (MIT), fp16 ONNX export by audiojs, pinned to a commit
+    best: {
+        kind: 'mel',
+        file: 'mel-band-roformer-kim.fp16.onnx',
+        url: 'https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3/mel-roformer.fp16.onnx',
+        bytes: 464_050_097,
+        sha256: 'adcbbb826f12453fbb86652b503242d565a9c81cdef1bca2fe0e54752eba91ef',
+    },
+    // UVR-MDX-NET Inst HQ 5
+    fast: {
+        kind: 'mdx',
+        file: 'UVR-MDX-NET-Inst_HQ_5.onnx',
+        url: 'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_5.onnx',
+        bytes: 59_074_342,
+        sha256: '811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000',
+    },
 };
+
+export const isModelId = (v: unknown): v is ModelId => v === 'best' || v === 'fast';
 const SAMPLE_RATE = 44_100;
 const MAX_SECONDS = 30 * 60;
 const IDLE_MS = 90_000;
@@ -101,51 +125,62 @@ function waveformPeaks(left: Float32Array, right: Float32Array): number[] {
 }
 
 /**
- * Makes instrumentals locally: downloads the separation model once, runs it in a
+ * Makes instrumentals locally: downloads a separation model once, runs it in a
  * utility process (GPU via DirectML when available), and writes the result to a
  * temporary WAV until the user decides to keep it.
  */
 export class SeparatorService extends EventEmitter {
     readonly tempDir: string;
-    private readonly modelPath: string;
+    private readonly modelDir: string;
     private worker: UtilityProcess | null = null;
     private idleTimer: NodeJS.Timeout | null = null;
-    private download: Promise<void> | null = null;
+    private readonly downloads = new Map<ModelId, Promise<void>>();
     private readonly running = new Map<string, JobMeta>();
     private readonly finished = new Map<string, FinishedJob>();
 
     constructor() {
         super();
         const data = app.getPath('userData');
-        this.modelPath = path.join(data, 'models', MODEL.file);
+        this.modelDir = path.join(data, 'models');
         this.tempDir = path.join(data, 'local-temp');
         fs.rmSync(this.tempDir, { recursive: true, force: true });
         fs.mkdirSync(this.tempDir, { recursive: true });
     }
 
-    modelStatus(): { installed: boolean; bytes: number } {
+    private modelPath(id: ModelId): string {
+        return path.join(this.modelDir, MODELS[id].file);
+    }
+
+    modelStatus(id: ModelId): { installed: boolean; bytes: number } {
         let installed = false;
         try {
-            installed = fs.statSync(this.modelPath).size === MODEL.bytes;
+            installed = fs.statSync(this.modelPath(id)).size === MODELS[id].bytes;
         } catch {
             /* not downloaded */
         }
-        return { installed, bytes: MODEL.bytes };
+        return { installed, bytes: MODELS[id].bytes };
     }
 
-    /** Downloads and verifies the model; concurrent callers share one download. */
-    downloadModel(): Promise<void> {
-        if (this.modelStatus().installed) return Promise.resolve();
-        this.download ??= this.fetchModel().finally(() => (this.download = null));
-        return this.download;
+    /** Downloads and verifies a model; concurrent callers share one download. */
+    downloadModel(id: ModelId): Promise<void> {
+        if (this.modelStatus(id).installed) return Promise.resolve();
+        let pending = this.downloads.get(id);
+        if (!pending) {
+            pending = this.fetchModel(id).finally(() => this.downloads.delete(id));
+            this.downloads.set(id, pending);
+        }
+        return pending;
     }
 
-    private async fetchModel(): Promise<void> {
-        fs.mkdirSync(path.dirname(this.modelPath), { recursive: true });
-        const part = this.modelPath + '.part';
-        const res = await net.fetch(MODEL.url);
+    private async fetchModel(id: ModelId): Promise<void> {
+        const model = MODELS[id];
+        const target = this.modelPath(id);
+        fs.mkdirSync(this.modelDir, { recursive: true });
+        const part = target + '.part';
+        const res = await net.fetch(model.url);
         if (!res.ok || !res.body) throw new Error(`Model download failed (${res.status})`);
         const out = fs.createWriteStream(part);
+        const hash = createHash('sha256');
         const reader = res.body.getReader();
         let received = 0;
         let lastEmit = 0;
@@ -154,10 +189,11 @@ export class SeparatorService extends EventEmitter {
                 const { done, value } = await reader.read();
                 if (done) break;
                 received += value.byteLength;
+                hash.update(value);
                 if (!out.write(value)) await new Promise<void>((r) => out.once('drain', () => r()));
                 if (Date.now() - lastEmit > 150) {
                     lastEmit = Date.now();
-                    this.emit('model-progress', { received, total: MODEL.bytes });
+                    this.emit('model-progress', { model: id, received, total: model.bytes });
                 }
             }
         } finally {
@@ -167,25 +203,28 @@ export class SeparatorService extends EventEmitter {
             fs.rmSync(part, { force: true });
             throw new Error(why);
         };
-        if (fs.statSync(part).size !== MODEL.bytes) fail('The model download was incomplete');
-        const fd = fs.openSync(part, 'r');
-        const tail = Buffer.alloc(10_000 * 1024);
-        fs.readSync(fd, tail, 0, tail.length, MODEL.bytes - tail.length);
-        fs.closeSync(fd);
-        if (createHash('md5').update(tail).digest('hex') !== MODEL.tailHash) fail('The model file failed verification');
-        fs.renameSync(part, this.modelPath);
-        this.emit('model-progress', { received: MODEL.bytes, total: MODEL.bytes });
+        if (received !== model.bytes) fail('The model download was incomplete');
+        if (hash.digest('hex') !== model.sha256) fail('The model file failed verification');
+        fs.renameSync(part, target);
+        this.emit('model-progress', { model: id, received: model.bytes, total: model.bytes });
     }
 
-    start(jobId: string, left: unknown, right: unknown, meta: JobMeta): void {
+    start(jobId: string, left: unknown, right: unknown, meta: JobMeta, model: ModelId): void {
         if (!JOB_ID.test(jobId)) throw new Error('Bad job id');
         if (!(left instanceof Float32Array) || !(right instanceof Float32Array) || left.length !== right.length) {
             throw new Error('Expected two equal-length Float32Array channels');
         }
         if (left.length < SAMPLE_RATE || left.length > SAMPLE_RATE * MAX_SECONDS) throw new Error('Unsupported length');
-        if (!this.modelStatus().installed) throw new Error('The vocal remover model isn’t installed');
+        if (!this.modelStatus(model).installed) throw new Error('The vocal remover model isn’t installed');
         this.running.set(jobId, meta);
-        this.ensureWorker().postMessage({ type: 'run', jobId, model: this.modelPath, left, right });
+        this.ensureWorker().postMessage({
+            type: 'run',
+            jobId,
+            model: this.modelPath(model),
+            kind: MODELS[model].kind,
+            left,
+            right,
+        });
     }
 
     cancel(jobId: string): void {
@@ -271,7 +310,7 @@ export class SeparatorService extends EventEmitter {
         }
     }
 
-    /** The model holds a few hundred MB of GPU memory; let it go when nothing is queued. */
+    /** A loaded model holds hundreds of MB of GPU memory; let it go when nothing is queued. */
     private scheduleIdle(): void {
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = setTimeout(() => {

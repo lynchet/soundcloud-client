@@ -1,6 +1,9 @@
 import { FFT } from './fft';
 
-/** Shape of an MDX-Net model, from UVR's model data. */
+/**
+ * Shape of a spectrogram model: FFT size, hop, and the bins × frames it takes.
+ * For MDX-Net these come from UVR's model data.
+ */
 export interface MdxConfig {
     nFft: number;
     hop: number;
@@ -107,10 +110,10 @@ export class Spectrogram {
                     li = spec[plane + at],
                     rr = spec[2 * plane + at],
                     ri = spec[3 * plane + at];
-                if (f === 0) {
-                    // a real signal's DC is real; like irfft, drop any imaginary part
-                    re[0] = lr;
-                    im[0] = rr;
+                if (f === 0 || f === nFft / 2) {
+                    // a real signal's DC and Nyquist bins are real; like irfft, drop any imaginary part
+                    re[f] = lr;
+                    im[f] = rr;
                     continue;
                 }
                 // Z = XL + i·XR, plus the mirrored half so the result is l + i·r

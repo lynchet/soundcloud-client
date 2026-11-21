@@ -4,13 +4,18 @@
  */
 import { readFileSync } from 'fs';
 import { Cancelled, INST_HQ_5, separate } from './mdx';
+import { MEL_ROFORMER_KIM, removeVocals, roformerShape } from './roformer';
 
 type Ort = typeof import('onnxruntime-node');
+
+/** mdx: MDX-Net, predicts the instrumental. mel: Mel-Band RoFormer, predicts the vocals. */
+export type ModelKind = 'mdx' | 'mel';
 
 interface RunMessage {
     type: 'run';
     jobId: string;
     model: string;
+    kind: ModelKind;
     left: Float32Array;
     right: Float32Array;
 }
@@ -32,16 +37,21 @@ let session: {
     path: string;
     device: 'gpu' | 'cpu';
     run: (x: Float32Array, batch: number) => Promise<Float32Array>;
+    release: () => Promise<void>;
 } | null = null;
 const cancelled = new Set<string>();
 let queue: Promise<void> = Promise.resolve();
 
-async function load(path: string) {
+async function load(path: string, kind: ModelKind) {
     if (session?.path === path) return session;
+    // only one model fits comfortably in GPU memory next to everything else
+    await session?.release().catch(() => {});
+    session = null;
     ort ??= require('onnxruntime-node') as Ort;
     // pass bytes, not a path: ONNX Runtime can't open paths past 260 characters on Windows
     const bytes = readFileSync(path);
-    const shape = INST_HQ_5;
+    const shape = kind === 'mel' ? roformerShape(MEL_ROFORMER_KIM) : INST_HQ_5;
+    const dims = [4, shape.dimF, shape.dimT];
     const attempt = async (device: 'gpu' | 'cpu') => {
         const s = await ort!.InferenceSession.create(bytes, {
             executionProviders: [device === 'gpu' ? 'dml' : 'cpu'],
@@ -50,13 +60,18 @@ async function load(path: string) {
         const input = s.inputNames[0];
         const output = s.outputNames[0];
         const run = async (x: Float32Array, batch: number) => {
-            const tensor = new ort!.Tensor('float32', x, [batch, 4, shape.dimF, shape.dimT]);
+            const tensor = new ort!.Tensor('float32', x, [batch, ...dims]);
             const res = await s.run({ [input]: tensor });
             return res[output].data as Float32Array;
         };
-        // a warm-up run surfaces driver problems now instead of mid-song
-        await run(new Float32Array(4 * shape.dimF * shape.dimT), 1);
-        return { path, device, run };
+        try {
+            // a warm-up run surfaces driver problems now instead of mid-song
+            await run(new Float32Array(4 * shape.dimF * shape.dimT), 1);
+        } catch (error) {
+            await s.release().catch(() => {});
+            throw error;
+        }
+        return { path, device, run, release: () => s.release() };
     };
     try {
         session = await attempt('gpu');
@@ -69,16 +84,21 @@ async function load(path: string) {
 async function handle(msg: RunMessage): Promise<void> {
     const started = Date.now();
     try {
-        const s = await load(msg.model);
+        const s = await load(msg.model, msg.kind);
         const gpu = s.device === 'gpu';
-        const res = await separate(msg.left, msg.right, INST_HQ_5, s.run, {
-            // on a GPU the extra passes cost seconds; on a CPU they'd cost minutes
-            overlap: gpu ? 0.5 : 0.25,
-            denoise: gpu,
-            isCancelled: () => cancelled.has(msg.jobId),
-            onProgress: (done, total) =>
-                port.postMessage({ type: 'progress', jobId: msg.jobId, done, total, device: s.device }),
-        });
+        const isCancelled = () => cancelled.has(msg.jobId);
+        const onProgress = (done: number, total: number) =>
+            port.postMessage({ type: 'progress', jobId: msg.jobId, done, total, device: s.device });
+        const res =
+            msg.kind === 'mel'
+                ? await removeVocals(msg.left, msg.right, MEL_ROFORMER_KIM, s.run, { isCancelled, onProgress })
+                : await separate(msg.left, msg.right, INST_HQ_5, s.run, {
+                      // on a GPU the extra passes cost seconds; on a CPU they'd cost minutes
+                      overlap: gpu ? 0.5 : 0.25,
+                      denoise: gpu,
+                      isCancelled,
+                      onProgress,
+                  });
         port.postMessage({
             type: 'done',
             jobId: msg.jobId,

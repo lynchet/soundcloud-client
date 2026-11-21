@@ -241,6 +241,23 @@ function Playback() {
                     <Switch k="fxSpectrum" />
                 </Row>
             </Group>
+            <Group title="Instrumentals">
+                <Row
+                    title="Vocal remover"
+                    desc="Best quality (Mel-Band RoFormer) leaves the least voice behind: a 464 MB download, about a minute per song on a graphics card. Fast (MDX-Net) is a 59 MB download and takes seconds."
+                >
+                    <Segmented<string>
+                        k="instrumentalModel"
+                        options={[
+                            ['best', 'Best quality'],
+                            ['fast', 'Fast'],
+                        ]}
+                    />
+                </Row>
+                <Row title="Save without asking" desc="Add finished instrumentals straight to Local files.">
+                    <Switch k="instrumentalAutoAdd" />
+                </Row>
+            </Group>
         </>
     );
 }

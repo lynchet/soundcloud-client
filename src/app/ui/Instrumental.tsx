@@ -27,13 +27,17 @@ function status(job: Job): string {
         case 'fetching':
             return 'Getting the audio';
         case 'separating': {
+            // the first progress arrives once the model is loaded and the first chunk is through
+            if (!job.separatingAt) return 'Starting the vocal remover';
             const left = timeLeft(job);
             const eta =
                 left === null
                     ? ''
                     : left < 10_000
                       ? ' · almost done'
-                      : ` · about ${Math.ceil(left / 10_000) * 10} s left`;
+                      : left < 90_000
+                        ? ` · about ${Math.ceil(left / 10_000) * 10} s left`
+                        : ` · about ${Math.round(left / 60_000)} min left`;
             return `Removing vocals · ${pct}${eta}`;
         }
         case 'ready':
@@ -117,23 +121,44 @@ function fmtMB(bytes: number): string {
 
 export function ModelQuestion() {
     const q = modelQuestion.value;
+    useEffect(() => {
+        if (!q) return;
+        const onKey = (e: KeyboardEvent) => e.key === 'Escape' && q.answer('no');
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [q]);
     if (!q) return null;
+    // someone who already has the fast model is being offered the better one
+    const upgrade = q.model === 'best' && q.fastReady;
     return (
-        <div class="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && q.answer(false)}>
+        <div class="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && q.answer('no')}>
             <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mq-title">
                 <div class="modal-icon">
                     <Icon name="micOff" />
                 </div>
-                <h3 id="mq-title">Set up the vocal remover</h3>
-                <p>
-                    Instrumentals are made by an AI separation model that runs on your PC, using your graphics card when
-                    it can. Nothing gets uploaded. It’s a one-time {fmtMB(q.bytes)} download.
-                </p>
+                <h3 id="mq-title">{upgrade ? 'Get the better vocal remover?' : 'Set up the vocal remover'}</h3>
+                {upgrade ? (
+                    <p>
+                        The Best quality model leaves less of the voice behind than the Fast one you have. It’s a
+                        one-time {fmtMB(q.bytes)} download and takes about a minute per song on a graphics card. You can
+                        switch back any time in Settings.
+                    </p>
+                ) : (
+                    <p>
+                        Instrumentals are made by an AI separation model that runs on your PC, using your graphics card
+                        when it can. Nothing gets uploaded. It’s a one-time {fmtMB(q.bytes)} download.
+                    </p>
+                )}
                 <div class="modal-actions end">
-                    <button type="button" class="btn ghost" onClick={() => q.answer(false)}>
-                        Not now
+                    <button type="button" class="btn ghost" onClick={() => q.answer('no')}>
+                        {upgrade ? 'Cancel' : 'Not now'}
                     </button>
-                    <button type="button" class="btn primary" onClick={() => q.answer(true)}>
+                    {upgrade && (
+                        <button type="button" class="btn" onClick={() => q.answer('fast')}>
+                            Keep using Fast
+                        </button>
+                    )}
+                    <button type="button" class="btn primary" onClick={() => q.answer('download')}>
                         <Icon name="download" /> Download and continue
                     </button>
                 </div>

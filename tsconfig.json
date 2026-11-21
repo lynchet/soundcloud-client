@@ -8,9 +8,7 @@
         "outDir": "tsc",
         "baseUrl": ".",
         "paths": {
-            "*": [
-                "node_modules/*"
-            ]
+            "*": ["node_modules/*"]
         },
         "skipLibCheck": true,
         "resolveJsonModule": true,
@@ -22,11 +20,6 @@
         "noFallthroughCasesInSwitch": true,
         "forceConsistentCasingInFileNames": true
     },
-    "include": [
-        "src/**/*"
-    ],
-    "exclude": [
-        "src/**/*.test.ts",
-        "src/app"
-    ]
+    "include": ["src/**/*"],
+    "exclude": ["src/**/*.test.ts", "src/app"]
 }
