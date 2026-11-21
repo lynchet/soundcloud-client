@@ -51,6 +51,7 @@ const ON = new Set([
     'toast',
     'ui',
     'sc:verified',
+    'sc:hardblock',
     'sep:model-progress',
     'sep:progress',
     'sep:done',

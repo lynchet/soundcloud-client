@@ -92,7 +92,6 @@ const TITLEBAR_HEIGHT = 44;
 // sign-in) presents as one consistent browser.
 const chromeMajor = (process.versions.chrome || '146').split('.')[0];
 const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
-const SEC_CH_UA = `"Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}", "Not-A.Brand";v="99"`;
 app.userAgentFallback = USER_AGENT;
 app.setAppUserModelId('com.soundcloud-client.desktop');
 
@@ -214,7 +213,8 @@ function effectsLabel(): string | null {
 // ---------------------------------------------------------------- sessions
 
 function configureSession(target: Electron.Session, isAppSession: boolean): void {
-    target.setUserAgent(USER_AGENT);
+    // the Accept-Language header and navigator.languages come from the same list, like a browser's
+    target.setUserAgent(USER_AGENT, app.getPreferredSystemLanguages().join(',') || 'en-US');
     target.webRequest.onBeforeSendHeaders(
         {
             urls: [
@@ -226,8 +226,8 @@ function configureSession(target: Electron.Session, isAppSession: boolean): void
         },
         (details, cb) => {
             const headers = details.requestHeaders;
-            if (headers['sec-ch-ua'] !== undefined) headers['sec-ch-ua'] = SEC_CH_UA;
-            if (headers['sec-ch-ua-platform'] !== undefined) headers['sec-ch-ua-platform'] = '"Windows"';
+            // client hints are left as Chromium sends them, so they match what pages read from
+            // navigator.userAgentData; rewriting them is the kind of mismatch bot checks look for
             // streams and artwork fetched by our player present like the web app's
             if (isAppSession && mainWindow && details.webContentsId === mainWindow.webContents.id) {
                 if (headers['Origin']) headers['Origin'] = 'https://soundcloud.com';
@@ -548,7 +548,7 @@ function registerIpc(): void {
     handleApp('sc:session', async () => ({ loggedIn: await bridge.isLoggedIn().catch(() => false) }));
     handleApp('auth:login', () => auth.login());
     handleApp('auth:logout', () => auth.logout());
-    handleApp('auth:verify', () => showChallenge(true));
+    handleApp('auth:verify', async () => (await bridge.reopenChallenge()) || showChallenge(true));
     onApp('telemetry:audio', (input: AudioEventInput) => {
         if (!input || typeof input !== 'object') return;
         const foreground = !!mainWindow && mainWindow.isVisible() && !mainWindow.isMinimized();
@@ -833,7 +833,7 @@ async function init(): Promise<void> {
         store,
         queueToastNotification,
     );
-    bridge = new ScBridge(scSession, USER_AGENT);
+    bridge = new ScBridge(scSession, USER_AGENT, () => mainWindow);
     auth = new AuthService(bridge, () => mainWindow, USER_AGENT);
     telemetry = new TelemetryService(bridge);
     challenge = new ChallengeWindow(scSession, USER_AGENT, () => mainWindow);
@@ -850,6 +850,11 @@ async function init(): Promise<void> {
         presenceService.setEffectsLabel(effectsLabel());
     });
     auth.on('changed', (loggedIn: boolean) => sendToApp('session:changed', { loggedIn }));
+    // the website's own protection tag shows its challenge in the bridge window
+    bridge.on('challenge', () => sendToApp('sc:blocked'));
+    bridge.on('verified', () => sendToApp('sc:verified'));
+    bridge.on('hardblock', () => sendToApp('sc:hardblock'));
+    // fallback when the tag couldn't: the app's own challenge window
     bridge.on('blocked', () => {
         sendToApp('sc:blocked');
         showChallenge().catch(() => {});

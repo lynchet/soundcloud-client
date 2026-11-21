@@ -16,6 +16,7 @@ import {
     settings,
     toast,
     togglePanel,
+    runAfterCheck,
 } from './state';
 import { loadFx } from './fx';
 import { dataEpoch } from './hooks';
@@ -183,6 +184,15 @@ native.on('sc:verified', () => {
     toast('Thanks, you’re verified', 'success');
     dataEpoch.value++;
     player.retryAfterCheck();
+    runAfterCheck();
+});
+native.on('sc:hardblock', () => {
+    toast(
+        'SoundCloud is blocking likes and other actions from this connection for now. If you use a VPN, try without it.',
+        'error',
+        undefined,
+        9000,
+    );
 });
 
 // the like state can change from anywhere (thumbar, menus); keep Discord and the taskbar in sync

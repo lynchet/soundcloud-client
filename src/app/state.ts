@@ -109,6 +109,22 @@ function requireLogin(): number | null {
     return me.id;
 }
 
+/** Actions SoundCloud's bot check stopped; they run again once the check is passed. */
+const afterCheck: (() => void)[] = [];
+
+export function runAfterCheck(): void {
+    for (const run of afterCheck.splice(0)) run();
+}
+
+/** True when the failure was the bot check, in which case `retry` is queued for after it. */
+function heldForCheck(error: unknown, retry: () => void): boolean {
+    const data = error instanceof api.ApiError ? (error.data as { blocked?: boolean; hard?: boolean } | null) : null;
+    // a hard block has no check to pass; that one fails normally
+    if (!data?.blocked || data.hard) return false;
+    afterCheck.push(retry);
+    return true;
+}
+
 function toggleIn<T>(set: Set<T>, id: T, on: boolean): Set<T> {
     const next = new Set(set);
     if (on) next.add(id);
@@ -124,8 +140,9 @@ export async function toggleTrackLike(trackId: number): Promise<void> {
     try {
         await api.setTrackLike(meId, trackId, on);
         api.invalidate(`users/${meId}/track_likes`);
-    } catch {
+    } catch (error) {
         likedTracks.value = toggleIn(likedTracks.value, trackId, !on);
+        if (heldForCheck(error, () => likedTracks.value.has(trackId) !== on && toggleTrackLike(trackId))) return;
         toast('Could not update your likes', 'error');
     }
 }
@@ -138,8 +155,9 @@ export async function togglePlaylistLike(id: number | string): Promise<void> {
     try {
         await api.setPlaylistLike(meId, id, on);
         api.invalidate('me/library');
-    } catch {
+    } catch (error) {
         likedPlaylists.value = toggleIn(likedPlaylists.value, id, !on);
+        if (heldForCheck(error, () => likedPlaylists.value.has(id) !== on && togglePlaylistLike(id))) return;
         toast('Could not update your library', 'error');
     }
 }
@@ -150,8 +168,9 @@ export async function toggleFollow(userId: number): Promise<void> {
     following.value = toggleIn(following.value, userId, on);
     try {
         await api.setFollow(userId, on);
-    } catch {
+    } catch (error) {
         following.value = toggleIn(following.value, userId, !on);
+        if (heldForCheck(error, () => following.value.has(userId) !== on && toggleFollow(userId))) return;
         toast('Could not update who you follow', 'error');
     }
 }
@@ -163,8 +182,9 @@ export async function toggleRepost(trackId: number): Promise<void> {
     try {
         await api.setTrackRepost(trackId, on);
         toast(on ? 'Reposted to your profile' : 'Repost removed', 'success');
-    } catch {
+    } catch (error) {
         reposted.value = toggleIn(reposted.value, trackId, !on);
+        if (heldForCheck(error, () => reposted.value.has(trackId) !== on && toggleRepost(trackId))) return;
         toast('Could not repost', 'error');
     }
 }
