@@ -1,175 +1,158 @@
-import type { ComponentChildren } from 'preact';
-import { useState } from 'preact/hooks';
+/* Media pieces every page shares, drawn with Polar's tokens. */
+import { Fragment, type ComponentChildren } from 'preact';
 import { native } from '../native';
 import { Icon } from './Icon';
+import { cn, EmptyState, IconButton, Spinner } from './orbit';
 
-/** Image that fades in once decoded, over a soft placeholder. */
+/** Artwork that fades in once decoded, over a quiet placeholder; a hairline keeps the edge crisp. */
 export function Artwork({
     src,
     alt = '',
-    class: cls = '',
+    class: cls,
     round = false,
     eager = false,
+    icon,
 }: {
     src: string;
     alt?: string;
     class?: string;
     round?: boolean;
     eager?: boolean;
+    icon?: string;
 }) {
-    const [loaded, setLoaded] = useState(false);
     return (
-        <div class={`art ${round ? 'round' : ''} ${cls}`}>
+        <div
+            class={cn(
+                'relative shrink-0 overflow-hidden bg-gray-100 dark:bg-polar-800',
+                round ? 'rounded-full' : 'rounded-md',
+                cls,
+            )}
+        >
             {src ? (
                 <img
+                    key={src}
                     src={src}
                     alt={alt}
                     loading={eager ? 'eager' : 'lazy'}
                     decoding="async"
                     draggable={false}
-                    class={loaded ? 'loaded' : ''}
-                    onLoad={() => setLoaded(true)}
+                    class="art-img absolute inset-0 size-full object-cover"
+                    onLoad={(e) => (e.currentTarget as HTMLElement).classList.add('loaded')}
                 />
             ) : (
-                <div class="art-empty">
-                    <Icon name={round ? 'user' : 'wave'} />
+                <div class="absolute inset-0 flex items-center justify-center text-gray-400 dark:text-polar-600 [&_svg]:size-[38%]">
+                    <Icon name={icon ?? (round ? 'user' : 'wave')} />
                 </div>
             )}
+            <span class="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-black/5 ring-inset dark:ring-white/5" />
         </div>
     );
 }
 
-export function IconButton({
-    icon,
-    label,
-    onClick,
-    active = false,
-    size = 'md',
-    class: cls = '',
-    disabled = false,
-}: {
-    icon: string;
-    label: string;
-    onClick?: (e: MouseEvent) => void;
-    active?: boolean;
-    size?: 'sm' | 'md' | 'lg';
-    class?: string;
-    disabled?: boolean;
-}) {
-    return (
-        <button
-            type="button"
-            class={`icon-btn ${size} ${active ? 'active' : ''} ${cls}`}
-            title={label}
-            aria-label={label}
-            aria-pressed={active}
-            disabled={disabled}
-            onClick={(e) => {
-                e.stopPropagation();
-                onClick?.(e as unknown as MouseEvent);
-            }}
-        >
-            <Icon name={icon} />
-        </button>
-    );
-}
+const PLAY_SIZES = {
+    sm: 'size-8 [&_svg]:size-3.5',
+    md: 'size-10 [&_svg]:size-4',
+    lg: 'size-12 [&_svg]:size-5',
+    xl: 'size-14 [&_svg]:size-6',
+};
 
+/** Polar's default button as a circle: black on light, white on dark. */
 export function PlayButton({
     playing,
     onClick,
     size = 'md',
     label,
+    class: cls,
 }: {
     playing: boolean;
     onClick: (e: MouseEvent) => void;
-    size?: 'sm' | 'md' | 'lg' | 'xl';
+    size?: keyof typeof PLAY_SIZES;
     label?: string;
+    class?: string;
 }) {
     return (
         <button
             type="button"
-            class={`play-btn ${size}`}
-            title={label ?? (playing ? 'Pause' : 'Play')}
+            class={cn(
+                'inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-black text-white transition-[opacity,transform] duration-100 hover:opacity-85 active:scale-95 dark:bg-white dark:text-black',
+                PLAY_SIZES[size],
+                cls,
+            )}
             aria-label={label ?? (playing ? 'Pause' : 'Play')}
             onClick={(e) => {
                 e.stopPropagation();
                 onClick(e as unknown as MouseEvent);
             }}
         >
-            <Icon name={playing ? 'pause' : 'play'} />
+            <Icon name={playing ? 'pause' : 'play'} filled class={playing ? '' : 'translate-x-px'} />
         </button>
     );
 }
 
-export function Pill({
-    children,
-    active,
+export function Clickable({
     onClick,
-    icon,
+    children,
+    class: cls,
+    title,
 }: {
+    onClick: () => void;
     children: ComponentChildren;
-    active?: boolean;
-    onClick?: () => void;
-    icon?: string;
+    class?: string;
+    title?: string;
 }) {
     return (
-        <button type="button" class={`pill ${active ? 'active' : ''}`} onClick={onClick}>
-            {icon && <Icon name={icon} />}
+        <span
+            role="link"
+            tabIndex={0}
+            class={cn('cursor-pointer underline-offset-2 hover:underline', cls)}
+            onClick={(e) => {
+                e.stopPropagation();
+                onClick();
+            }}
+            onKeyDown={(e) => e.key === 'Enter' && onClick()}
+            title={title}
+        >
             {children}
-        </button>
+        </span>
     );
 }
 
-export function Tabs<T extends string>({
-    value,
-    options,
-    onChange,
-}: {
-    value: T;
-    options: [T, string][];
-    onChange: (v: T) => void;
-}) {
+/** Items separated by quiet dots, for the line of facts under a title. */
+export function MetaLine({ items, class: cls }: { items: ComponentChildren[]; class?: string }) {
+    const shown = items.filter((x) => x !== null && x !== undefined && x !== false && x !== '');
     return (
-        <div class="tabs" role="tablist">
-            {options.map(([v, label]) => (
-                <button
-                    key={v}
-                    type="button"
-                    role="tab"
-                    aria-selected={v === value}
-                    class={v === value ? 'active' : ''}
-                    onClick={() => onChange(v)}
-                >
-                    {label}
-                </button>
+        <div class={cn('flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-gray-500 dark:text-polar-400', cls)}>
+            {shown.map((x, i) => (
+                <Fragment key={i}>
+                    {i > 0 && (
+                        <span aria-hidden="true" class="text-gray-300 dark:text-polar-700">
+                            ·
+                        </span>
+                    )}
+                    <span class="inline-flex items-center gap-1.5 [&_svg]:size-3.5">{x}</span>
+                </Fragment>
             ))}
         </div>
     );
 }
 
-export function Empty({
-    icon = 'wave',
+/** Header of the queue and effects cards. */
+export function PanelHeader({
     title,
     children,
-    action,
+    onClose,
 }: {
-    icon?: string;
-    title: string;
+    title: ComponentChildren;
     children?: ComponentChildren;
-    action?: { label: string; run: () => void };
+    onClose: () => void;
 }) {
     return (
-        <div class="empty">
-            <div class="empty-icon">
-                <Icon name={icon} />
+        <div class="flex items-center justify-between gap-x-3">
+            <h2 class="text-xl font-normal text-black dark:text-white">{title}</h2>
+            <div class="flex items-center gap-x-2">
+                {children}
+                <IconButton icon="x" label="Close" onClick={onClose} />
             </div>
-            <h3>{title}</h3>
-            {children && <p>{children}</p>}
-            {action && (
-                <button type="button" class="btn primary" onClick={action.run}>
-                    {action.label}
-                </button>
-            )}
         </div>
     );
 }
@@ -180,13 +163,13 @@ export function ErrorState({ error, retry }: { error: unknown; retry?: () => voi
     if (blocked) {
         // SoundCloud's bot check: the challenge opens in its own window; this page reloads once it's passed
         return (
-            <Empty
+            <EmptyState
                 icon="info"
                 title="SoundCloud wants a quick check"
                 action={{ label: 'Show the check', run: () => native.invoke('auth:verify').catch(() => {}) }}
             >
                 It thinks this might be a bot. Finish the check in the window that opened and this page loads again.
-            </Empty>
+            </EmptyState>
         );
     }
     const message =
@@ -200,25 +183,38 @@ export function ErrorState({ error, retry }: { error: unknown; retry?: () => voi
                     : 'You seem to be offline.'
                 : 'SoundCloud didn’t answer. Try again in a moment.';
     return (
-        <Empty icon="info" title="Couldn’t load this" action={retry && { label: 'Try again', run: retry }}>
+        <EmptyState icon="alert" title="Couldn’t load this" action={retry && { label: 'Try again', run: retry }}>
             {message}
-        </Empty>
+        </EmptyState>
     );
 }
 
-export function Spinner() {
-    return <div class="spinner" aria-label="Loading" />;
+export function PageLoader() {
+    return (
+        <div class="flex h-72 items-center justify-center text-gray-400 dark:text-polar-500">
+            <Spinner />
+        </div>
+    );
+}
+
+export function Skeleton({ class: cls, width }: { class?: string; width?: string }) {
+    return (
+        <div
+            class={cn('animate-pulse rounded-md bg-gray-100 dark:bg-polar-800', cls)}
+            style={width ? { width } : undefined}
+        />
+    );
 }
 
 export function SkeletonRows({ count = 8 }: { count?: number }) {
     return (
-        <div class="skeleton-rows">
+        <div class="flex flex-col">
             {Array.from({ length: count }, (_, i) => (
-                <div key={i} class="skeleton-row" style={{ animationDelay: `${i * 40}ms` }}>
-                    <div class="sk sk-art" />
-                    <div class="sk-lines">
-                        <div class="sk sk-line" style={{ width: `${40 + ((i * 17) % 35)}%` }} />
-                        <div class="sk sk-line short" style={{ width: `${20 + ((i * 11) % 20)}%` }} />
+                <div key={i} class="flex h-14 items-center gap-x-4 px-2">
+                    <Skeleton class="size-10 rounded-md" />
+                    <div class="flex flex-1 flex-col gap-y-2">
+                        <Skeleton class="h-3" width={`${36 + ((i * 17) % 30)}%`} />
+                        <Skeleton class="h-2.5" width={`${18 + ((i * 11) % 18)}%`} />
                     </div>
                 </div>
             ))}
@@ -228,68 +224,16 @@ export function SkeletonRows({ count = 8 }: { count?: number }) {
 
 export function SkeletonCards({ count = 6 }: { count?: number }) {
     return (
-        <div class="card-row">
+        <div class="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-x-5 gap-y-8 overflow-hidden">
             {Array.from({ length: count }, (_, i) => (
-                <div key={i} class="card skeleton-card" style={{ animationDelay: `${i * 50}ms` }}>
-                    <div class="sk sk-cover" />
-                    <div class="sk sk-line" />
-                    <div class="sk sk-line short" />
+                <div key={i} class="flex flex-col gap-y-3">
+                    <div class="aspect-square w-full animate-pulse rounded-lg bg-gray-100 dark:bg-polar-800" />
+                    <div class="flex flex-col gap-y-2">
+                        <div class="h-3 w-3/4 animate-pulse rounded-md bg-gray-100 dark:bg-polar-800" />
+                        <div class="h-2.5 w-1/2 animate-pulse rounded-md bg-gray-100 dark:bg-polar-800" />
+                    </div>
                 </div>
             ))}
         </div>
-    );
-}
-
-export function Section({
-    title,
-    action,
-    children,
-}: {
-    title?: ComponentChildren;
-    action?: { label: string; run: () => void };
-    children: ComponentChildren;
-}) {
-    return (
-        <section class="section">
-            {(title || action) && (
-                <header class="section-head">
-                    {title && <h2>{title}</h2>}
-                    {action && (
-                        <button type="button" class="link-btn" onClick={action.run}>
-                            {action.label}
-                        </button>
-                    )}
-                </header>
-            )}
-            {children}
-        </section>
-    );
-}
-
-export function Clickable({
-    onClick,
-    children,
-    class: cls = '',
-    title,
-}: {
-    onClick: () => void;
-    children: ComponentChildren;
-    class?: string;
-    title?: string;
-}) {
-    return (
-        <span
-            role="link"
-            tabIndex={0}
-            class={`clickable ${cls}`}
-            onClick={(e) => {
-                e.stopPropagation();
-                onClick();
-            }}
-            onKeyDown={(e) => e.key === 'Enter' && onClick()}
-            title={title}
-        >
-            {children}
-        </span>
     );
 }

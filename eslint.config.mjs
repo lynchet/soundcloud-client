@@ -47,7 +47,7 @@ export default defineConfig([
     },
     {
         // AudioWorklet scope; its globals are declared in the file
-        files: ['src/app/pitch-worklet.js'],
+        files: ['src/app/pitch-worklet.js', 'src/app/loudness-worklet.js', 'src/app/limiter-worklet.js'],
         languageOptions: {
             sourceType: 'script',
         },

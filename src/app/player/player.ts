@@ -1,11 +1,13 @@
-import { batch, computed, signal } from '@preact/signals';
+import { batch, computed, effect, signal } from '@preact/signals';
 import Hls from 'hls.js';
 import { native } from '../native';
 import * as api from '../sc/api';
 import type { SCTrack } from '../sc/types';
-import { AudioGraph } from '../audio/graph';
+import { AudioGraph, type Reduction } from '../audio/graph';
 import { FX_DEFAULTS, type FxState } from '../../shared/fxTypes';
 import { likedTracks, session, setting, toast, toggleTrackLike } from '../state';
+import { NORMALIZE_MODES } from '../audio/loudness';
+import type { NormalizeMode } from '../audio/loudness';
 import { artistName, trackArt, uuid } from '../util';
 
 const DRM_LICENSE_URL = 'https://license.media-streaming.soundcloud.cloud/playback/widevine';
@@ -43,6 +45,8 @@ class Player {
     readonly muted = signal(false);
     readonly preview = signal(false);
     readonly fx = signal<FxState>({ ...FX_DEFAULTS });
+    /** what the output stage is holding back (the deepest of the last second, so a readout stays readable) */
+    readonly reduction = signal<Reduction>({ relief: 0, limit: 0 });
     readonly upNext = computed(() => this.queue.value.slice(this.index.value + 1));
 
     private unshuffled: SCTrack[] | null = null;
@@ -74,6 +78,10 @@ class Player {
         this.restore();
         setInterval(() => this.persist(), 5000);
         window.addEventListener('beforeunload', () => this.persist());
+        effect(() => {
+            const mode = normalizeMode();
+            this.graph?.setNormalize(mode);
+        });
     }
 
     // ---------------------------------------------------------------- element + graph
@@ -82,8 +90,13 @@ class Player {
         if (this.graph) return;
         try {
             this.graph = new AudioGraph(this.audio);
+            this.graph.onReduction = (r) => this.showReduction(r);
             this.graph.apply(this.fx.value);
+            this.graph.setNormalize(normalizeMode());
+            this.graph.setTrack(trackKey(this.current.value));
             this.graph.setVolume(this.muted.value ? 0 : this.volume.value);
+            // made before anything plays (restoring the last track, say): let it rest until then
+            if (!this.playing.value) this.graph.sleepSoon();
             // the element's own volume still scales what it feeds the graph; volume lives on the graph now
             this.audio.volume = 1;
             this.audio.muted = false;
@@ -95,6 +108,8 @@ class Player {
 
     private bindElement(): void {
         const a = this.audio;
+        // wake the audio thread the moment playback is asked for, before any sound arrives
+        a.addEventListener('play', () => this.graph?.resume());
         a.addEventListener('playing', () => {
             batch(() => {
                 this.playing.value = true;
@@ -114,6 +129,7 @@ class Player {
         a.addEventListener('pause', () => {
             this.playing.value = false;
             this.stopTimers();
+            this.graph?.sleepSoon();
             if (!a.ended && this.playActive) {
                 this.playActive = false;
                 this.report('pause');
@@ -169,8 +185,27 @@ class Player {
         }
     }
 
-    private attach(info: api.StreamInfo): void {
+    /**
+     * Empties the element and drops its decryption keys. A protected track leaves its Widevine
+     * keys on the element, and whatever stream starts next holds on to them; the protected track
+     * after that then can't set its own ("the existing ContentDecryptionModule object cannot be
+     * removed at this time") and fails. Dropping them also lets the decryption module close while
+     * plain tracks play.
+     */
+    private async clearElement(): Promise<void> {
+        const a = this.audio;
+        if (a.getAttribute('src') !== null) {
+            a.removeAttribute('src');
+            a.load();
+        }
+        if (a.mediaKeys) await a.setMediaKeys(null).catch(() => {});
+    }
+
+    /** Puts a stream on the element; false when a newer track took over meanwhile. */
+    private async attach(info: api.StreamInfo, token: number): Promise<boolean> {
         this.destroyHls();
+        await this.clearElement();
+        if (token !== this.loadToken) return false;
         const drm = info.drm;
         if ((info.protocol === 'hls' || drm) && Hls.isSupported()) {
             const hls = new Hls({
@@ -201,14 +236,29 @@ class Player {
                     },
                 },
             });
+            // a failing stream often reports several fatal errors in a row; the first one decides,
+            // or the rest would cut short the retry it started
+            let failed = false;
+            let recoveries = 0;
             hls.on(Hls.Events.ERROR, (_e, data) => {
-                if (!data.fatal) return;
-                if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                if (!data.fatal || failed) return;
+                // a decoder hiccup usually clears on a reattach; one that keeps coming back is treated like any failure
+                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && recoveries++ < 2) {
                     hls.recoverMediaError();
-                } else if (data.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR) {
-                    // a refused license won't change with a fresh URL; retrying only burns requests
+                    return;
+                }
+                failed = true;
+                if (data.details === Hls.ErrorDetails.KEY_SYSTEM_NO_ACCESS) {
+                    // the web engine has no Widevine; another try won't change that
                     this.destroyHls();
-                    this.skipBroken('SoundCloud wouldn’t license this protected track to the app');
+                    this.skipBroken('This PC can’t play protected tracks: Widevine isn’t available');
+                } else if (data.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR) {
+                    // a fresh stream brings a fresh license token; once per track, like any stream error
+                    this.onStreamError(
+                        data.details === Hls.ErrorDetails.KEY_SYSTEM_LICENSE_REQUEST_FAILED
+                            ? 'SoundCloud wouldn’t license this protected track to the app'
+                            : 'Couldn’t decrypt this protected track',
+                    );
                 } else {
                     this.onStreamError();
                 }
@@ -219,14 +269,15 @@ class Player {
         } else {
             this.audio.src = info.url;
         }
+        return true;
     }
 
-    /** Signed stream URLs expire; re-resolve once per track and resume where we were. */
-    private async onStreamError(): Promise<void> {
+    /** Signed stream URLs and license tokens expire; re-resolve once per track and resume where we were. */
+    private async onStreamError(giveUp = 'Playback failed'): Promise<void> {
         const track = this.current.value;
         if (!track) return;
         if (track.local) return this.skipBroken('This file is missing');
-        if (this.reresolved) return this.skipBroken('Playback failed');
+        if (this.reresolved) return this.skipBroken(giveUp);
         this.reresolved = true;
         const at = this.audio.currentTime * 1000;
         const token = this.loadToken;
@@ -234,7 +285,7 @@ class Player {
             const info = await api.streamFor(track, this.quality(), true);
             if (token !== this.loadToken) return;
             this.pendingSeek = at;
-            this.attach(info);
+            if (!(await this.attach(info, token))) return;
             if (this.playing.value || this.buffering.value) await this.audio.play().catch(() => {});
         } catch (error) {
             if (token === this.loadToken) this.fail(error);
@@ -279,6 +330,7 @@ class Player {
             this.buffering.value = autoplay;
             this.preview.value = false;
         });
+        this.graph?.setTrack(trackKey(track));
         this.needPlayReport = autoplay;
         this.playActive = false;
         this.manualTrigger = trigger === 'manual';
@@ -305,7 +357,7 @@ class Player {
             this.preview.value = info.snipped;
             if (info.snipped) toast('Preview only: this track is a 30-second clip for your account', 'info');
             this.pendingSeek = startAt;
-            this.attach(info);
+            if (!(await this.attach(info, token))) return;
             if (autoplay) await this.audio.play();
             else this.buffering.value = false;
         } catch (error) {
@@ -523,6 +575,30 @@ class Player {
         if (t) toggleTrackLike(t.id);
     }
 
+    private reductionNow: Reduction = { relief: 0, limit: 0 };
+    private reductionSince = { relief: 0, limit: 0 };
+    private reductionTimer: ReturnType<typeof setTimeout> | null = null;
+
+    /** The stage reports up to ten times a second; shown is the deepest value of the last second. */
+    private showReduction(now: Reduction): void {
+        this.reductionNow = now;
+        const t = performance.now();
+        const shown = { ...this.reduction.value };
+        for (const key of ['relief', 'limit'] as const) {
+            if (now[key] >= shown[key] || t - this.reductionSince[key] > 1000) {
+                shown[key] = now[key];
+                this.reductionSince[key] = t;
+            }
+        }
+        this.reduction.value = shown;
+        // reports stop when nothing changes; settle on the last one
+        if (this.reductionTimer) clearTimeout(this.reductionTimer);
+        this.reductionTimer = setTimeout(() => {
+            this.reductionTimer = null;
+            this.reduction.value = this.reductionNow;
+        }, 1100);
+    }
+
     // ---------------------------------------------------------------- effects
 
     applyFx(state: FxState): void {
@@ -725,3 +801,13 @@ function shuffleInPlace<T>(a: T[]): T[] {
 }
 
 export const player = new Player();
+
+/** The volume normalisation level from Settings. */
+function normalizeMode(): NormalizeMode {
+    const m = setting<string>('normalize', 'loud') as NormalizeMode;
+    return NORMALIZE_MODES.includes(m) ? m : 'loud';
+}
+
+function trackKey(track: SCTrack | null): string | null {
+    return track ? String(track.id) : null;
+}

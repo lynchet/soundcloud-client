@@ -1,65 +1,88 @@
+import type { ComponentChildren } from 'preact';
 import { usePaged } from '../hooks';
 import * as api from '../sc/api';
 import type { SCItem, SCPlaylist, SCTrack, SCUser } from '../sc/types';
 import { route, to } from '../router';
+import { searchOpen } from '../state';
 import { player } from '../player/player';
 import { ctx, playPlaylist, playUser } from '../actions';
-import { avatar, compact, playlistArt, trackArt, artistName } from '../util';
+import { artistName, avatar, compact, playlistArt, trackArt } from '../util';
 import { TrackList } from '../ui/TrackList';
-import { CardGrid, PlaylistCard, Shelf, UserCard } from '../ui/Cards';
-import { Artwork, Empty, ErrorState, PlayButton, Section, SkeletonCards, SkeletonRows, Tabs } from '../ui/common';
+import { CardGrid, PlaylistCard, ShelfSection, UserCard } from '../ui/Cards';
+import { Artwork, ErrorState, PlayButton, SkeletonCards, SkeletonRows } from '../ui/common';
 import { Icon } from '../ui/Icon';
+import { Button, EmptyState, Headline, Page, Pill, Section, Tabs } from '../ui/orbit';
 
 type Kind = api.SearchKind;
 
+/** The best match, as a large Polar card with its play button. */
 function TopResult({ item, tracks, q }: { item: SCItem; tracks: SCTrack[]; q: string }) {
     const playing = player.playing.value;
+    let art: string;
+    let title: ComponentChildren;
+    let kind: string;
+    let sub: ComponentChildren;
+    let open: () => void;
+    let play: () => void;
+    let live = false;
+    let round = false;
     if (item.kind === 'track') {
-        const active = player.current.value?.id === item.id;
-        return (
-            <div class="top-result" onClick={() => to.track(item.id)}>
-                <Artwork src={trackArt(item, 't300x300')} />
-                <div class="tr-name">{item.title}</div>
-                <div class="tr-kind">
-                    <span class="badge">Track</span> {artistName(item)}
-                </div>
-                <div class="top-play">
-                    <PlayButton
-                        playing={active && playing}
-                        onClick={() => player.playTrack(item, ctx.search(q), tracks)}
-                        size="lg"
-                    />
-                </div>
-            </div>
-        );
-    }
-    if (item.kind === 'user') {
+        live = player.current.value?.id === item.id && playing;
+        art = trackArt(item, 't300x300');
+        title = item.title;
+        kind = 'Track';
+        sub = artistName(item);
+        open = () => to.track(item.id);
+        play = () => (live ? player.toggle() : player.playTrack(item, ctx.search(q), tracks));
+    } else if (item.kind === 'user') {
         const u = item as SCUser;
-        return (
-            <div class="top-result" onClick={() => to.user(u.id)}>
-                <Artwork src={avatar(u, 't300x300')} round />
-                <div class="tr-name">
-                    {u.username} {u.verified && <Icon name="verified" class="verified" />}
-                </div>
-                <div class="tr-kind">
-                    <span class="badge">Artist</span> {compact(u.followers_count)} followers
-                </div>
-                <div class="top-play">
-                    <PlayButton playing={false} onClick={() => playUser(u)} size="lg" />
-                </div>
-            </div>
+        art = avatar(u, 't300x300');
+        round = true;
+        title = (
+            <>
+                {u.username}
+                {u.verified && <Icon name="verified" class="size-5 text-blue-500" />}
+            </>
         );
+        kind = 'Artist';
+        sub = `${compact(u.followers_count)} followers`;
+        open = () => to.user(u.id);
+        play = () => playUser(u);
+    } else {
+        const p = item as SCPlaylist;
+        art = playlistArt(p);
+        title = p.title;
+        kind = p.is_album ? 'Album' : 'Playlist';
+        sub = p.user?.username;
+        open = () => to.playlist(p.id);
+        play = () => playPlaylist(p);
     }
-    const p = item as SCPlaylist;
     return (
-        <div class="top-result" onClick={() => to.playlist(p.id)}>
-            <Artwork src={playlistArt(p)} />
-            <div class="tr-name">{p.title}</div>
-            <div class="tr-kind">
-                <span class="badge">{p.is_album ? 'Album' : 'Playlist'}</span> {p.user?.username}
+        <div
+            role="link"
+            tabIndex={0}
+            class="group relative flex h-full cursor-pointer flex-col gap-y-6 rounded-xl bg-gray-50 p-6 transition-colors hover:bg-gray-100 dark:bg-polar-800 dark:hover:bg-polar-700"
+            onClick={open}
+            onKeyDown={(e) => e.key === 'Enter' && open()}
+        >
+            <Artwork src={art} round={round} class={round ? 'size-24' : 'size-24 rounded-lg'} />
+            <div class="flex min-w-0 flex-col gap-y-2">
+                <div class="flex min-w-0 items-center gap-x-2 truncate text-2xl font-normal text-black dark:text-white">
+                    {title}
+                </div>
+                <div class="flex min-w-0 items-center gap-x-2 text-sm text-gray-500 dark:text-polar-400">
+                    <Pill class="dark:bg-polar-700">{kind}</Pill>
+                    <span class="truncate">{sub}</span>
+                </div>
             </div>
-            <div class="top-play">
-                <PlayButton playing={false} onClick={() => playPlaylist(p)} size="lg" />
+            <div
+                class={
+                    live
+                        ? 'absolute right-5 bottom-5'
+                        : 'absolute right-5 bottom-5 translate-y-1 opacity-0 transition-[opacity,translate] group-hover:translate-y-0 group-hover:opacity-100'
+                }
+            >
+                <PlayButton playing={live} onClick={play} size="lg" />
             </div>
         </div>
     );
@@ -78,30 +101,35 @@ export function Search() {
     );
 
     return (
-        <div class="page">
-            <div class="page-title">
-                <h1>
-                    <span class="dim">Results for</span> {q}
-                </h1>
-            </div>
-            <Tabs<Kind>
-                value={kind}
-                onChange={setKind}
-                options={[
-                    ['all', 'All'],
-                    ['tracks', 'Tracks'],
-                    ['users', 'Artists'],
-                    ['playlists', 'Playlists'],
-                    ['albums', 'Albums'],
-                ]}
-            />
+        <Page
+            title={<Headline class="truncate">{q}</Headline>}
+            description="Results from SoundCloud"
+            titleActions={
+                <Button variant="secondary" onClick={() => (searchOpen.value = true)}>
+                    <Icon name="search" class="size-4" /> New search
+                </Button>
+            }
+            header={
+                <Tabs<Kind>
+                    value={kind}
+                    onChange={setKind}
+                    options={[
+                        ['all', 'All'],
+                        ['tracks', 'Tracks'],
+                        ['users', 'Artists'],
+                        ['playlists', 'Playlists'],
+                        ['albums', 'Albums'],
+                    ]}
+                />
+            }
+        >
             {results.error && !results.items.length ? (
                 <ErrorState error={results.error} retry={results.reload} />
             ) : null}
             {!results.loading && !results.items.length && !results.error && (
-                <Empty icon="search" title="No results">
+                <EmptyState icon="search" title="No results">
                     Try different words, or paste a soundcloud.com link.
-                </Empty>
+                </EmptyState>
             )}
             {results.loading &&
                 !results.items.length &&
@@ -109,54 +137,50 @@ export function Search() {
 
             {kind === 'all' && results.items.length > 0 && (
                 <>
-                    <div class="search-top">
+                    <div class="grid grid-cols-1 gap-8 @4xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                         <Section title="Top result">
                             <TopResult item={results.items[0]} tracks={tracks} q={q} />
                         </Section>
                         {tracks.length > 0 && (
                             <Section title="Tracks" action={{ label: 'Show all', run: () => setKind('tracks') }}>
-                                <TrackList tracks={tracks.slice(0, 5)} context={ctx.search(q)} showIndex={false} />
+                                <TrackList tracks={tracks.slice(0, 4)} context={ctx.search(q)} showIndex={false} />
                             </Section>
                         )}
                     </div>
                     {users.length > 0 && (
-                        <Section title="Artists" action={{ label: 'Show all', run: () => setKind('users') }}>
-                            <Shelf>
-                                {users.map((u) => (
-                                    <UserCard key={u.id} user={u} />
-                                ))}
-                            </Shelf>
-                        </Section>
+                        <ShelfSection title="Artists" action={{ label: 'Show all', run: () => setKind('users') }}>
+                            {users.map((u) => (
+                                <UserCard key={u.id} user={u} />
+                            ))}
+                        </ShelfSection>
                     )}
                     {playlists.length > 0 && (
-                        <Section
+                        <ShelfSection
                             title="Playlists and albums"
                             action={{ label: 'Show all', run: () => setKind('playlists') }}
                         >
-                            <Shelf>
-                                {playlists.map((p) => (
-                                    <PlaylistCard key={p.id} playlist={p} />
-                                ))}
-                            </Shelf>
-                        </Section>
+                            {playlists.map((p) => (
+                                <PlaylistCard key={p.id} playlist={p} />
+                            ))}
+                        </ShelfSection>
                     )}
-                    {tracks.length > 5 && (
+                    {tracks.length > 4 && (
                         <Section title="More tracks">
-                            <TrackList tracks={tracks.slice(5)} context={ctx.search(q)} showIndex={false} />
+                            <TrackList tracks={tracks.slice(4)} context={ctx.search(q)} showIndex={false} />
                         </Section>
                     )}
                 </>
             )}
 
             {kind === 'tracks' && (
-                <>
+                <div class="flex flex-col gap-y-3">
                     <TrackList
                         tracks={tracks}
                         context={ctx.search(q)}
                         onEnd={results.hasMore ? results.more : undefined}
                     />
                     {results.loading && tracks.length > 0 && <SkeletonRows count={3} />}
-                </>
+                </div>
             )}
             {kind === 'users' && (
                 <CardGrid>
@@ -173,10 +197,12 @@ export function Search() {
                 </CardGrid>
             )}
             {kind !== 'tracks' && kind !== 'all' && results.hasMore && !results.loading && (
-                <button type="button" class="btn load-more" onClick={results.more}>
-                    Show more
-                </button>
+                <div class="flex justify-center">
+                    <Button variant="secondary" onClick={results.more}>
+                        Show more
+                    </Button>
+                </div>
             )}
-        </div>
+        </Page>
     );
 }

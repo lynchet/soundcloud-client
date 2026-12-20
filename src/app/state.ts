@@ -17,7 +17,7 @@ export const reposted = signal<Set<number>>(new Set());
 
 export const settings = signal<Record<string, unknown>>({});
 export const rightPanel = signal<'none' | 'queue' | 'effects'>('none');
-export const searchFocus = signal(0);
+export const searchOpen = signal(false);
 export const closePromptOpen = signal(false);
 
 export interface Toast {

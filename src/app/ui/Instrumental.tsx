@@ -18,6 +18,7 @@ import { saveSetting } from '../state';
 import { artistName, trackArt } from '../util';
 import { Artwork } from './common';
 import { Icon } from './Icon';
+import { Button, cn, IconButton, Modal, Switch } from './orbit';
 
 function status(job: Job): string {
     const pct = `${Math.round(job.progress * 100)}%`;
@@ -47,7 +48,7 @@ function status(job: Job): string {
     }
 }
 
-export function JobCard({ job }: { job: Job }) {
+export function JobCard({ job, flat = false }: { job: Job; flat?: boolean }) {
     // re-render each second so the time-left estimate keeps moving
     const [, tick] = useState(0);
     useEffect(() => {
@@ -59,59 +60,62 @@ export function JobCard({ job }: { job: Job }) {
     // fetching has no real progress; show a moving sliver instead of a stuck bar
     const indeterminate = job.stage === 'fetching';
     return (
-        <div class={`job-card ${job.stage}`}>
-            <Artwork src={trackArt(job.track, 't67x67')} class="job-art" />
-            <div class="job-main">
-                <div class="job-title" title={job.track.title}>
+        <div
+            class={cn(
+                'pointer-events-auto flex items-center gap-x-3 p-3',
+                !flat &&
+                    'animate-rise rounded-xl border border-gray-200 bg-white shadow-lg dark:border-polar-800 dark:bg-polar-900',
+            )}
+        >
+            <Artwork src={trackArt(job.track, 't67x67')} class="size-10" />
+            <div class="flex min-w-0 flex-1 flex-col gap-y-1">
+                <div class="truncate text-sm text-black dark:text-white" title={job.track.title}>
                     {job.track.title}
                 </div>
-                <div class="job-status">{status(job)}</div>
+                <div
+                    class={cn(
+                        'truncate text-xs',
+                        job.stage === 'error' ? 'text-red-500' : 'text-gray-500 dark:text-polar-400',
+                    )}
+                >
+                    {status(job)}
+                </div>
                 {busy && (
-                    <div class={`job-bar ${indeterminate ? 'indeterminate' : ''}`}>
-                        <span style={{ width: indeterminate ? undefined : `${Math.max(2, job.progress * 100)}%` }} />
+                    <div class="relative mt-0.5 h-1 overflow-hidden rounded-full bg-gray-200 dark:bg-polar-700">
+                        <span
+                            class={cn(
+                                'absolute inset-y-0 left-0 rounded-full bg-blue-500 transition-[width] duration-300',
+                                indeterminate && 'progress-indeterminate',
+                            )}
+                            style={{ width: indeterminate ? undefined : `${Math.max(2, job.progress * 100)}%` }}
+                        />
                     </div>
                 )}
             </div>
             {job.stage === 'ready' ? (
-                <div class="job-actions">
-                    <button type="button" class="btn sm primary" onClick={() => keepJob(job.id)}>
+                <div class="flex shrink-0 items-center gap-x-1">
+                    <Button size="sm" onClick={() => keepJob(job.id)}>
                         Save
-                    </button>
-                    <button
-                        type="button"
-                        class="icon-btn sm"
-                        title="Discard"
-                        aria-label="Discard"
-                        onClick={() => discardJob(job.id)}
-                    >
-                        <Icon name="x" />
-                    </button>
+                    </Button>
+                    <IconButton icon="x" label="Discard" onClick={() => discardJob(job.id)} />
                 </div>
             ) : (
-                <button
-                    type="button"
-                    class="icon-btn sm"
-                    title={busy ? 'Cancel' : 'Dismiss'}
-                    aria-label={busy ? 'Cancel' : 'Dismiss'}
-                    onClick={() => cancelJob(job.id)}
-                >
-                    <Icon name="x" />
-                </button>
+                <IconButton icon="x" label={busy ? 'Cancel' : 'Dismiss'} onClick={() => cancelJob(job.id)} />
             )}
         </div>
     );
 }
 
-/** Progress cards in the corner, from any page (the Local files page shows them inline instead). */
+/** Progress cards above the toasts, from any page (Local files shows them inline instead). */
 export function JobsDock() {
     const list = jobs.value.filter((j) => !readyQueue.value.includes(j.id));
     if (!list.length || route.value.name === 'local') return null;
     return (
-        <div class="jobs-dock">
+        <>
             {list.slice(-3).map((j) => (
                 <JobCard key={j.id} job={j} />
             ))}
-        </div>
+        </>
     );
 }
 
@@ -131,39 +135,36 @@ export function ModelQuestion() {
     // someone who already has the fast model is being offered the better one
     const upgrade = q.model === 'best' && q.fastReady;
     return (
-        <div class="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && q.answer('no')}>
-            <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mq-title">
-                <div class="modal-icon">
+        <Modal title="Vocal remover" onClose={() => q.answer('no')}>
+            <div class="flex flex-col gap-y-6 p-6">
+                <div class="flex size-12 items-center justify-center rounded-full bg-gray-100 text-black dark:bg-polar-800 dark:text-white [&_svg]:size-5">
                     <Icon name="micOff" />
                 </div>
-                <h3 id="mq-title">{upgrade ? 'Get the better vocal remover?' : 'Set up the vocal remover'}</h3>
-                {upgrade ? (
-                    <p>
-                        The Best quality model leaves less of the voice behind than the Fast one you have. It’s a
-                        one-time {fmtMB(q.bytes)} download and takes about a minute per song on a graphics card. You can
-                        switch back any time in Settings.
+                <div class="flex flex-col gap-y-2">
+                    <h3 class="text-xl font-normal text-black dark:text-white">
+                        {upgrade ? 'Get the better vocal remover?' : 'Set up the vocal remover'}
+                    </h3>
+                    <p class="text-sm leading-relaxed text-gray-500 dark:text-polar-400">
+                        {upgrade
+                            ? `The Best quality model leaves less of the voice behind than the Fast one you have. It’s a one-time ${fmtMB(q.bytes)} download and takes about a minute per song on a graphics card. You can switch back any time in Settings.`
+                            : `Instrumentals are made by an AI separation model that runs on your PC, using your graphics card when it can. Nothing gets uploaded. It’s a one-time ${fmtMB(q.bytes)} download.`}
                     </p>
-                ) : (
-                    <p>
-                        Instrumentals are made by an AI separation model that runs on your PC, using your graphics card
-                        when it can. Nothing gets uploaded. It’s a one-time {fmtMB(q.bytes)} download.
-                    </p>
-                )}
-                <div class="modal-actions end">
-                    <button type="button" class="btn ghost" onClick={() => q.answer('no')}>
+                </div>
+                <div class="flex flex-wrap justify-end gap-2">
+                    <Button variant="ghost" onClick={() => q.answer('no')}>
                         {upgrade ? 'Cancel' : 'Not now'}
-                    </button>
+                    </Button>
                     {upgrade && (
-                        <button type="button" class="btn" onClick={() => q.answer('fast')}>
+                        <Button variant="secondary" onClick={() => q.answer('fast')}>
                             Keep using Fast
-                        </button>
+                        </Button>
                     )}
-                    <button type="button" class="btn primary" onClick={() => q.answer('download')}>
-                        <Icon name="download" /> Download and continue
-                    </button>
+                    <Button onClick={() => q.answer('download')}>
+                        <Icon name="download" class="size-4" /> Download and continue
+                    </Button>
                 </div>
             </div>
-        </div>
+        </Modal>
     );
 }
 
@@ -199,17 +200,17 @@ function Preview({ url, peaks }: { url: string; peaks: number[] }) {
     const lo = Math.min(...peaks);
     const span = Math.max(...peaks) - lo || 1;
     return (
-        <div class="inst-preview">
+        <div class="flex items-center gap-x-4 rounded-xl border border-gray-200 p-3 dark:border-polar-800">
             <button
                 type="button"
-                class="pl-play sm"
+                class="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-black text-white transition-opacity hover:opacity-85 dark:bg-white dark:text-black [&_svg]:size-4"
                 aria-label={playing ? 'Pause preview' : 'Play preview'}
                 onClick={toggle}
             >
-                <Icon name={playing ? 'pause' : 'play'} />
+                <Icon name={playing ? 'pause' : 'play'} filled class={playing ? '' : 'translate-x-px'} />
             </button>
             <div
-                class="inst-wave"
+                class="wave-bars flex h-10 flex-1 cursor-pointer items-center gap-[2px]"
                 onPointerDown={(e) => {
                     const a = audio.current;
                     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -243,51 +244,41 @@ export function ReadyPrompt() {
     const close = () => (readyQueue.value = readyQueue.value.filter((x) => x !== id));
     const where = job.device === 'gpu' ? 'on your graphics card' : 'on your processor';
     return (
-        <div class="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && close()}>
-            <div class="modal inst-ready" role="dialog" aria-modal="true" aria-labelledby="ir-title">
-                <div class="inst-head">
-                    <Artwork src={trackArt(t, 't300x300')} class="inst-art" eager />
-                    <div>
-                        <small>Instrumental ready</small>
-                        <h3 id="ir-title">{t.title}</h3>
-                        <p>{artistName(t)}</p>
+        <Modal title="Instrumental ready" onClose={close} width="w-[520px]">
+            <div class="flex flex-col gap-y-6 p-6">
+                <div class="flex items-center gap-x-4">
+                    <Artwork src={trackArt(t, 't300x300')} class="size-20 rounded-lg" eager />
+                    <div class="flex min-w-0 flex-col gap-y-1">
+                        <h3 class="truncate text-xl font-normal text-black dark:text-white">{t.title}</h3>
+                        <p class="truncate text-xl font-normal text-gray-400 dark:text-polar-400">{artistName(t)}</p>
                     </div>
                 </div>
                 <Preview url={job.result.url} peaks={job.result.peaks} />
-                <p class="inst-note">
+                <p class="text-sm text-gray-500 dark:text-polar-400">
                     Vocals removed in {Math.round(job.result.seconds)} s {where}. Add it to Local files to keep it?
                 </p>
-                <label class="remember inst-always">
-                    <span class="switch">
-                        <input
-                            type="checkbox"
-                            checked={always}
-                            onChange={(e) => setAlways((e.target as HTMLInputElement).checked)}
-                        />
-                        <span />
-                    </span>
+                <label class="flex cursor-pointer items-center gap-x-3 text-sm text-black dark:text-white">
+                    <Switch checked={always} onChange={setAlways} label="Always add to Local files without asking" />
                     Always add to Local files without asking
                 </label>
-                <div class="modal-actions end">
-                    <button type="button" class="btn ghost" onClick={() => discardJob(job.id)}>
+                <div class="flex flex-wrap justify-end gap-2">
+                    <Button variant="ghost" onClick={() => discardJob(job.id)}>
                         Discard
-                    </button>
-                    <button type="button" class="btn" onClick={() => playJob(job.id)}>
-                        <Icon name="play" /> Play now
-                    </button>
-                    <button
-                        type="button"
-                        class="btn primary"
+                    </Button>
+                    <Button variant="secondary" onClick={() => playJob(job.id)}>
+                        <Icon name="play" filled class="size-3.5" /> Play now
+                    </Button>
+                    <Button
                         onClick={() => {
                             if (always) saveSetting('instrumentalAutoAdd', true);
                             keepJob(job.id);
                         }}
                     >
                         Add to Local files
-                    </button>
+                    </Button>
                 </div>
             </div>
-        </div>
+        </Modal>
     );
 }
 
@@ -323,24 +314,19 @@ export function ConfirmDialog() {
     }, [c]);
     if (!c) return null;
     return (
-        <div class="modal-backdrop" onPointerDown={(e) => e.target === e.currentTarget && c.answer(false)}>
-            <div class="modal" role="alertdialog" aria-modal="true">
-                <h3>{c.title}</h3>
-                <p>{c.body}</p>
-                <div class="modal-actions end">
-                    <button type="button" class="btn ghost" onClick={() => c.answer(false)}>
+        <Modal title={c.title} onClose={() => c.answer(false)} role="alertdialog" width="w-[440px]">
+            <div class="flex flex-col gap-y-6 p-6">
+                <p class="text-sm leading-relaxed text-gray-500 dark:text-polar-400">{c.body}</p>
+                <div class="flex justify-end gap-2">
+                    <Button variant="ghost" onClick={() => c.answer(false)}>
                         Cancel
-                    </button>
-                    <button
-                        type="button"
-                        class={`btn primary ${c.danger ? 'danger' : ''}`}
-                        onClick={() => c.answer(true)}
-                    >
+                    </Button>
+                    <Button variant={c.danger ? 'destructive' : 'default'} onClick={() => c.answer(true)}>
                         {c.action}
-                    </button>
+                    </Button>
                 </div>
             </div>
-        </div>
+        </Modal>
     );
 }
 

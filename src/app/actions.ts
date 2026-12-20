@@ -115,18 +115,39 @@ export interface MenuItem {
     run: () => void;
     danger?: boolean;
     separator?: boolean;
+    checked?: boolean;
 }
 
-export const menu = signal<{ x: number; y: number; items: MenuItem[] } | null>(null);
+export interface MenuState {
+    x: number;
+    y: number;
+    items: MenuItem[];
+    /** the control it opened from; the menu lines up with it instead of the cursor */
+    anchor?: { left: number; right: number; top: number; bottom: number; width: number };
+    side?: 'top' | 'bottom';
+    width?: 'anchor';
+}
 
-export function openMenu(e: MouseEvent, items: MenuItem[]): void {
+export const menu = signal<MenuState | null>(null);
+
+export function openMenu(
+    e: MouseEvent,
+    items: MenuItem[],
+    opts: { side?: 'top' | 'bottom'; width?: 'anchor' } = {},
+): void {
     e.preventDefault();
     e.stopPropagation();
     const target = e.currentTarget as HTMLElement | null;
-    // the "…" button anchors under itself; right-click opens at the cursor
+    // the "…" buttons anchor to themselves; right-click opens at the cursor
     if (e.type === 'click' && target) {
         const r = target.getBoundingClientRect();
-        menu.value = { x: r.right, y: r.bottom + 4, items };
+        menu.value = {
+            x: r.right,
+            y: r.bottom + 4,
+            items,
+            anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width },
+            ...opts,
+        };
     } else {
         menu.value = { x: e.clientX, y: e.clientY, items };
     }

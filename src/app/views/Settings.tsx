@@ -1,97 +1,118 @@
+/*
+ * Settings, laid out like Polar's: each section is a page of titled groups, every group a
+ * bordered box of rows with the control on the right. The sidebar lists the sections.
+ */
 import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
-import { navigate, route } from '../router';
-import { saveSetting, session, setting, settings, signIn, signOut, toast } from '../state';
+import { route } from '../router';
+import { saveSetting, session, settings, signIn, signOut, toast } from '../state';
 import { presence } from '../presence';
-import { native } from '../native';
+import { native, SHORTCUTS } from '../native';
 import { useAsync } from '../hooks';
 import { avatar, clamp } from '../util';
-import { Artwork, Clickable } from '../ui/common';
 import { Icon } from '../ui/Icon';
+import {
+    Avatar,
+    Button,
+    cn,
+    INPUT_CLASS,
+    Kbd,
+    Page,
+    SegmentedControl,
+    Select,
+    SettingsGroup,
+    SettingsItem,
+    Status,
+    Switch,
+} from '../ui/orbit';
 
-type Section = 'general' | 'playback' | 'discord' | 'lastfm' | 'webhooks' | 'proxy' | 'account' | 'shortcuts' | 'about';
+export type SettingsSectionId =
+    | 'general'
+    | 'playback'
+    | 'discord'
+    | 'lastfm'
+    | 'webhooks'
+    | 'proxy'
+    | 'account'
+    | 'shortcuts'
+    | 'about';
 
-const SECTIONS: { id: Section; title: string; icon: string }[] = [
-    { id: 'general', title: 'General', icon: 'settings' },
-    { id: 'playback', title: 'Playback', icon: 'wave' },
-    { id: 'discord', title: 'Discord', icon: 'discord' },
-    { id: 'lastfm', title: 'Last.fm', icon: 'radio' },
-    { id: 'webhooks', title: 'Webhooks', icon: 'webhook' },
-    { id: 'proxy', title: 'Proxy', icon: 'globe' },
-    { id: 'account', title: 'Account', icon: 'user' },
-    { id: 'shortcuts', title: 'Shortcuts', icon: 'keyboard' },
-    { id: 'about', title: 'About', icon: 'info' },
+export const SETTINGS_GROUPS: { title: string; items: { id: SettingsSectionId; title: string; icon: string }[] }[] = [
+    {
+        title: 'App',
+        items: [
+            { id: 'general', title: 'General', icon: 'general' },
+            { id: 'playback', title: 'Playback', icon: 'playback' },
+        ],
+    },
+    {
+        title: 'Integrations',
+        items: [
+            { id: 'discord', title: 'Discord', icon: 'discord' },
+            { id: 'lastfm', title: 'Last.fm', icon: 'lastfm' },
+            { id: 'webhooks', title: 'Webhooks', icon: 'webhooks' },
+        ],
+    },
+    {
+        title: 'Connection',
+        items: [
+            { id: 'account', title: 'Account', icon: 'account' },
+            { id: 'proxy', title: 'Proxy', icon: 'proxy' },
+        ],
+    },
+    {
+        title: 'Help',
+        items: [
+            { id: 'shortcuts', title: 'Shortcuts', icon: 'keyboard' },
+            { id: 'about', title: 'About', icon: 'about' },
+        ],
+    },
 ];
+
+const DESCRIPTIONS: Record<SettingsSectionId, string> = {
+    general: 'How the app looks and behaves.',
+    playback: 'Quality, loudness and the vocal remover.',
+    discord: 'Show what you’re listening to on your Discord profile.',
+    lastfm: 'Scrobble what you play to your Last.fm profile.',
+    webhooks: 'Post each track you play to a URL.',
+    proxy: 'Route SoundCloud traffic through a proxy.',
+    account: 'Your SoundCloud account and other logins on this PC.',
+    shortcuts: 'Keys that work anywhere in the app.',
+    about: 'Version and source.',
+};
 
 const REPO_URL = 'https://github.com/lynchet/soundcloud-client';
 const openExternal = (url: string) => native.invoke('app:open-external', url);
 
-// ---------------------------------------------------------------- controls
-
-function Row({
-    title,
-    desc,
-    children,
-    disabled,
-}: {
-    title: string;
-    desc?: ComponentChildren;
-    children?: ComponentChildren;
-    disabled?: boolean;
-}) {
+function Link({ href, children }: { href: string; children: ComponentChildren }) {
     return (
-        <div class={`row ${disabled ? 'disabled' : ''}`}>
-            <div class="row-text">
-                <div class="row-title">{title}</div>
-                {desc && <div class="row-desc">{desc}</div>}
-            </div>
-            {children && <div class="row-control">{children}</div>}
-        </div>
+        <a class="cursor-pointer text-blue-500 hover:text-blue-400 hover:underline" onClick={() => openExternal(href)}>
+            {children}
+        </a>
     );
 }
 
-function Group({ title, children }: { title?: string; children: ComponentChildren }) {
+// ---------------------------------------------------------------- controls bound to a setting
+
+function Toggle({ k, onChange }: { k: string; onChange?: (v: boolean) => void }) {
     return (
-        <div class="group">
-            {title && <h3>{title}</h3>}
-            <div class="card-box">{children}</div>
-        </div>
+        <Switch
+            checked={!!settings.value[k]}
+            onChange={async (v) => {
+                await saveSetting(k, v);
+                onChange?.(v);
+            }}
+        />
     );
 }
 
-function Switch({ k, onChange }: { k: string; onChange?: (v: boolean) => void }) {
-    const on = !!settings.value[k];
+function Choice<T extends string | number>({ k, options }: { k: string; options: [T, string][] }) {
     return (
-        <label class="switch">
-            <input
-                type="checkbox"
-                checked={on}
-                onChange={async (e) => {
-                    const v = (e.target as HTMLInputElement).checked;
-                    await saveSetting(k, v);
-                    onChange?.(v);
-                }}
-            />
-            <span />
-        </label>
-    );
-}
-
-function Segmented<T extends string | number>({ k, options }: { k: string; options: [T, string][] }) {
-    const value = settings.value[k];
-    return (
-        <div class="segmented">
-            {options.map(([v, label]) => (
-                <button
-                    type="button"
-                    key={String(v)}
-                    class={value === v ? 'active' : ''}
-                    onClick={() => saveSetting(k, v)}
-                >
-                    {label}
-                </button>
-            ))}
-        </div>
+        <SegmentedControl<T>
+            value={settings.value[k] as T}
+            onChange={(v) => saveSetting(k, v)}
+            options={options.map(([value, label]) => ({ value, label }))}
+        />
     );
 }
 
@@ -99,23 +120,22 @@ function Text({
     k,
     placeholder,
     secret,
-    width,
+    class: cls,
 }: {
     k: string;
     placeholder?: string;
     secret?: boolean;
-    width?: string;
+    class?: string;
 }) {
     const [value, setValue] = useState(String(settings.value[k] ?? ''));
     useEffect(() => setValue(String(settings.value[k] ?? '')), [settings.value[k]]);
     return (
         <input
-            class="field"
+            class={cn(INPUT_CLASS, 'w-60', cls)}
             type={(secret ? 'password' : 'text') as 'text'}
             placeholder={placeholder}
             spellcheck={false}
             value={value}
-            style={width ? { width } : undefined}
             onInput={(e) => setValue((e.target as HTMLInputElement).value)}
             onChange={(e) => saveSetting(k, (e.target as HTMLInputElement).value.trim())}
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
@@ -140,63 +160,66 @@ function Range({
     useEffect(() => setValue(Number(settings.value[k] ?? min)), [settings.value[k]]);
     const pct = ((value - min) / (max - min)) * 100;
     return (
-        <div class="range-wrap">
+        <div class="flex w-60 items-center gap-x-3">
             <input
                 type="range"
-                class="slider"
+                class="range knob flex-1"
                 min={min}
                 max={max}
                 step={step}
                 value={value}
-                style={{ '--fill': `${pct}%` }}
+                style={{ '--from': '0%', '--to': `${pct}%` }}
                 onInput={(e) => setValue(Number((e.target as HTMLInputElement).value))}
                 onChange={(e) => saveSetting(k, clamp(Number((e.target as HTMLInputElement).value), min, max))}
             />
-            <output>{format(value)}</output>
+            <output class="w-12 text-right text-sm text-black tabular-nums dark:text-white">{format(value)}</output>
         </div>
     );
 }
 
-// ---------------------------------------------------------------- pages
+// ---------------------------------------------------------------- sections
 
 function General() {
     return (
         <>
-            <Group title="Appearance">
-                <Row title="Theme">
-                    <Segmented<string>
+            <SettingsGroup title="Appearance" description="The theme, the size of everything, and the glow.">
+                <SettingsItem title="Theme">
+                    <Choice<string>
                         k="theme"
                         options={[
                             ['dark', 'Dark'],
                             ['light', 'Light'],
                         ]}
                     />
-                </Row>
-                <Row title="Interface size" desc="Ctrl + and Ctrl − also work.">
+                </SettingsItem>
+                <SettingsItem title="Interface size" description="Ctrl + and Ctrl − also work.">
                     <Range k="uiScale" min={0.7} max={1.6} step={0.05} format={(v) => `${Math.round(v * 100)}%`} />
-                </Row>
-                <Row title="Sound-reactive glow" desc="The light along the bottom that moves with the music.">
-                    <Switch k="glow" />
-                </Row>
-            </Group>
-            <Group title="Startup">
-                <Row title="Open on">
-                    <select
-                        class="field"
+                </SettingsItem>
+                <SettingsItem
+                    title="Sound-reactive glow"
+                    description="The light behind the player that moves with the music."
+                >
+                    <Toggle k="glow" />
+                </SettingsItem>
+            </SettingsGroup>
+            <SettingsGroup title="Startup">
+                <SettingsItem title="Open on" description="The page you see when the app starts.">
+                    <Select<string>
                         value={String(settings.value.startPage ?? 'home')}
-                        onChange={(e) => saveSetting('startPage', (e.target as HTMLSelectElement).value)}
-                    >
-                        <option value="home">Home</option>
-                        <option value="feed">Feed</option>
-                        <option value="library">Library</option>
-                        <option value="likes">Likes</option>
-                        <option value="history">History</option>
-                    </select>
-                </Row>
-            </Group>
-            <Group title="Window">
-                <Row title="When I close the window">
-                    <Segmented<string>
+                        onChange={(v) => saveSetting('startPage', v)}
+                        options={[
+                            ['home', 'Home'],
+                            ['feed', 'Feed'],
+                            ['library', 'Library'],
+                            ['likes', 'Likes'],
+                            ['history', 'History'],
+                        ]}
+                    />
+                </SettingsItem>
+            </SettingsGroup>
+            <SettingsGroup title="Window">
+                <SettingsItem title="When I close the window">
+                    <Choice<string>
                         k="closeAction"
                         options={[
                             ['ask', 'Ask'],
@@ -204,14 +227,14 @@ function General() {
                             ['quit', 'Quit'],
                         ]}
                     />
-                </Row>
-                <Row title="Minimize to tray" desc="The minimize button hides the window into the tray.">
-                    <Switch k="minimizeToTray" />
-                </Row>
-                <Row title="Install updates automatically">
-                    <Switch k="autoUpdaterEnabled" />
-                </Row>
-            </Group>
+                </SettingsItem>
+                <SettingsItem
+                    title="Minimize to tray"
+                    description="The minimize button hides the window into the tray."
+                >
+                    <Toggle k="minimizeToTray" />
+                </SettingsItem>
+            </SettingsGroup>
         </>
     );
 }
@@ -219,45 +242,62 @@ function General() {
 function Playback() {
     return (
         <>
-            <Group>
-                <Row title="Audio quality" desc="High streams AAC at 160 kbps when SoundCloud has it.">
-                    <Segmented<string>
+            <SettingsGroup title="Streaming">
+                <SettingsItem title="Audio quality" description="High streams AAC at 160 kbps when SoundCloud has it.">
+                    <Choice<string>
                         k="audioQuality"
                         options={[
                             ['high', 'High'],
                             ['low', 'Data saver'],
                         ]}
                     />
-                </Row>
-                <Row title="Autoplay" desc="When the queue runs out, keep going with similar tracks.">
-                    <Switch k="autoplay" />
-                </Row>
-            </Group>
-            <Group title="Effects">
-                <Row title="Remember effects" desc="Keep speed, pitch, reverb and EQ between sessions.">
-                    <Switch k="fxRemember" />
-                </Row>
-                <Row title="Spectrum" desc="Live frequency bars behind the EQ curve.">
-                    <Switch k="fxSpectrum" />
-                </Row>
-            </Group>
-            <Group title="Instrumentals">
-                <Row
-                    title="Vocal remover"
-                    desc="Best quality (Mel-Band RoFormer) leaves the least voice behind: a 464 MB download, about a minute per song on a graphics card. Fast (MDX-Net) is a 59 MB download and takes seconds."
+                </SettingsItem>
+                <SettingsItem
+                    title="Normalize volume"
+                    description="Brings every track to the same loudness, so quiet uploads aren't drowned out by loud ones."
                 >
-                    <Segmented<string>
+                    <Choice<string>
+                        k="normalize"
+                        options={[
+                            ['off', 'Off'],
+                            ['quiet', 'Quiet'],
+                            ['normal', 'Normal'],
+                            ['loud', 'Loud'],
+                        ]}
+                    />
+                </SettingsItem>
+                <SettingsItem title="Autoplay" description="When the queue runs out, keep going with similar tracks.">
+                    <Toggle k="autoplay" />
+                </SettingsItem>
+            </SettingsGroup>
+            <SettingsGroup title="Effects">
+                <SettingsItem title="Remember effects" description="Keep speed, pitch, reverb and EQ between sessions.">
+                    <Toggle k="fxRemember" />
+                </SettingsItem>
+                <SettingsItem title="Spectrum" description="Live frequency bars behind the EQ curve.">
+                    <Toggle k="fxSpectrum" />
+                </SettingsItem>
+            </SettingsGroup>
+            <SettingsGroup title="Instrumentals" description="The vocal remover runs on your PC; nothing is uploaded.">
+                <SettingsItem
+                    title="Vocal remover"
+                    description="Best quality (Mel-Band RoFormer) leaves the least voice behind: a 464 MB download, about a minute per song on a graphics card. Fast (MDX-Net) is a 59 MB download and takes seconds."
+                >
+                    <Choice<string>
                         k="instrumentalModel"
                         options={[
                             ['best', 'Best quality'],
                             ['fast', 'Fast'],
                         ]}
                     />
-                </Row>
-                <Row title="Save without asking" desc="Add finished instrumentals straight to Local files.">
-                    <Switch k="instrumentalAutoAdd" />
-                </Row>
-            </Group>
+                </SettingsItem>
+                <SettingsItem
+                    title="Save without asking"
+                    description="Add finished instrumentals straight to Local files."
+                >
+                    <Toggle k="instrumentalAutoAdd" />
+                </SettingsItem>
+            </SettingsGroup>
         </>
     );
 }
@@ -270,6 +310,7 @@ const dcTime = (sec: number) => {
     return h ? `${h}:${m}:${s}` : `${m}:${s}`;
 };
 
+/** What friends see on your Discord profile, drawn with the app's own tokens. */
 function DiscordPreview() {
     const a = presence.value.activity;
     const [, tick] = useState(0);
@@ -277,11 +318,12 @@ function DiscordPreview() {
         const t = setInterval(() => tick((n) => n + 1), 1000);
         return () => clearInterval(t);
     }, []);
+    const head = <div class="text-xs text-gray-500 dark:text-polar-400">Listening to SoundCloud</div>;
     if (!a) {
         return (
-            <div class="dc-preview">
-                <div class="dc-head">Listening to SoundCloud</div>
-                <div class="dc-empty">
+            <div class="flex flex-col gap-y-3 rounded-lg bg-gray-50 p-4 dark:bg-polar-800">
+                {head}
+                <div class="text-sm text-gray-500 dark:text-polar-400">
                     {settings.value.discordRichPresence ? 'Nothing showing. Play a track.' : 'Rich Presence is off.'}
                 </div>
             </div>
@@ -290,25 +332,31 @@ function DiscordPreview() {
     const total = a.startTimestamp && a.endTimestamp ? a.endTimestamp - a.startTimestamp : 0;
     const done = total ? clamp(Date.now() - a.startTimestamp!, 0, total) : 0;
     return (
-        <div class="dc-preview">
-            <div class="dc-head">Listening to SoundCloud</div>
-            <div class="dc-body">
-                <div class="dc-art" style={a.largeImage ? { backgroundImage: `url("${a.largeImage}")` } : undefined}>
+        <div class="flex flex-col gap-y-3 rounded-lg bg-gray-50 p-4 dark:bg-polar-800">
+            {head}
+            <div class="flex items-center gap-x-4">
+                <div
+                    class="relative size-20 shrink-0 rounded-md bg-gray-200 bg-cover bg-center dark:bg-polar-700"
+                    style={a.largeImage ? { backgroundImage: `url("${a.largeImage}")` } : undefined}
+                >
                     {a.smallImage && (
-                        <div class="badge">
+                        <div class="absolute -right-1.5 -bottom-1.5 flex size-7 items-center justify-center rounded-full bg-black text-white ring-4 ring-gray-50 dark:bg-white dark:text-black dark:ring-polar-800 [&_svg]:size-3.5">
                             <Icon name={a.paused ? 'pause' : 'logo'} />
                         </div>
                     )}
                 </div>
-                <div class="dc-text">
-                    <div class="l1">{a.details}</div>
-                    <div class="l2">{a.state}</div>
-                    {a.effects && <div class="l3">{a.effects}</div>}
+                <div class="flex min-w-0 flex-1 flex-col gap-y-0.5">
+                    <div class="truncate text-sm text-black dark:text-white">{a.details}</div>
+                    <div class="truncate text-sm text-gray-600 dark:text-polar-300">{a.state}</div>
+                    {a.effects && <div class="truncate text-xs text-gray-500 dark:text-polar-400">{a.effects}</div>}
                     {total > 0 && (
-                        <div class="dc-bar">
+                        <div class="mt-1.5 flex items-center gap-x-2 text-[10px] text-gray-500 tabular-nums dark:text-polar-500">
                             <span>{dcTime(done / 1000)}</span>
-                            <div class="track">
-                                <div class="fill" style={{ width: `${(done / total) * 100}%` }} />
+                            <div class="h-1 flex-1 overflow-hidden rounded-full bg-gray-200 dark:bg-polar-700">
+                                <div
+                                    class="h-full rounded-full bg-black dark:bg-white"
+                                    style={{ width: `${(done / total) * 100}%` }}
+                                />
                             </div>
                             <span>{dcTime(total / 1000)}</span>
                         </div>
@@ -316,9 +364,14 @@ function DiscordPreview() {
                 </div>
             </div>
             {a.buttons.length > 0 && (
-                <div class="dc-buttons">
+                <div class="flex flex-col gap-y-1.5">
                     {a.buttons.map((b) => (
-                        <div key={b}>{b}</div>
+                        <div
+                            key={b}
+                            class="rounded-lg bg-gray-200 py-1.5 text-center text-xs text-black dark:bg-polar-700 dark:text-white"
+                        >
+                            {b}
+                        </div>
                     ))}
                 </div>
             )}
@@ -329,11 +382,11 @@ function DiscordPreview() {
 function Discord() {
     const p = presence.value;
     const on = !!settings.value.discordRichPresence;
-    const headline = {
-        connected: p.user?.username ?? 'Connected',
-        connecting: 'Connecting…',
-        disconnected: 'Not connected',
-        disabled: 'Off',
+    const status = {
+        connected: { label: 'Connected', color: 'green' as const },
+        connecting: { label: 'Connecting', color: 'yellow' as const },
+        disconnected: { label: 'Not connected', color: 'red' as const },
+        disabled: { label: 'Off', color: 'gray' as const },
     }[p.state];
     const sub =
         p.state === 'connected'
@@ -343,34 +396,39 @@ function Discord() {
               : (p.lastError ?? 'Retrying in the background.');
     return (
         <>
-            <div class="group">
-                <div class="card-box">
-                    <div class={`dc-status ${p.state}`}>
-                        <div
-                            class="dc-avatar"
-                            style={p.user?.avatarUrl ? { backgroundImage: `url("${p.user.avatarUrl}")` } : undefined}
-                        >
-                            {!p.user?.avatarUrl && <Icon name="discord" />}
-                        </div>
-                        <div class="row-text">
-                            <div class="row-title">{headline}</div>
-                            <div class="row-desc">{sub}</div>
-                        </div>
-                        {p.state !== 'disabled' && (
-                            <button type="button" class="btn ghost" onClick={() => native.send('presence:reconnect')}>
-                                Reconnect
-                            </button>
-                        )}
+            <SettingsGroup title="Status">
+                <div class="flex items-center gap-x-4 px-5 py-4">
+                    <div
+                        class="flex size-10 shrink-0 items-center justify-center rounded-full bg-gray-100 bg-cover bg-center text-gray-500 dark:bg-polar-800 dark:text-polar-400 [&_svg]:size-5"
+                        style={p.user?.avatarUrl ? { backgroundImage: `url("${p.user.avatarUrl}")` } : undefined}
+                    >
+                        {!p.user?.avatarUrl && <Icon name="discord" />}
                     </div>
+                    <div class="flex min-w-0 flex-1 flex-col gap-y-1">
+                        <div class="flex items-center gap-x-2">
+                            <span class="truncate text-sm text-black dark:text-white">
+                                {p.user?.username ?? 'Discord'}
+                            </span>
+                            <Status status={status.label} color={status.color} size="small" />
+                        </div>
+                        <div class="truncate text-sm text-gray-500 dark:text-polar-400">{sub}</div>
+                    </div>
+                    {p.state !== 'disabled' && (
+                        <Button variant="secondary" size="sm" onClick={() => native.send('presence:reconnect')}>
+                            Reconnect
+                        </Button>
+                    )}
+                </div>
+                <div class="px-5 py-4">
                     <DiscordPreview />
                 </div>
-            </div>
-            <Group title="Rich Presence">
-                <Row title="Show what I’m listening to" desc="Needs the Discord desktop app running.">
-                    <Switch k="discordRichPresence" />
-                </Row>
-                <Row title="Member list shows" desc="The text after “Listening to”." disabled={!on}>
-                    <Segmented<number>
+            </SettingsGroup>
+            <SettingsGroup title="Rich Presence">
+                <SettingsItem title="Show what I’m listening to" description="Needs the Discord desktop app running.">
+                    <Toggle k="discordRichPresence" />
+                </SettingsItem>
+                <SettingsItem title="Member list shows" description="The text after “Listening to”." disabled={!on}>
+                    <Choice<number>
                         k="statusDisplayType"
                         options={[
                             [0, 'SoundCloud'],
@@ -378,48 +436,50 @@ function Discord() {
                             [2, 'Track'],
                         ]}
                     />
-                </Row>
-                <Row title="Show active effects" desc="Adds a line like “Slowed + Reverb · 0.82×”." disabled={!on}>
-                    <Switch k="discordShowEffects" />
-                </Row>
-                <Row title="Keep it up while paused" disabled={!on}>
-                    <Switch k="displayWhenIdling" />
-                </Row>
-                <Row title="SoundCloud icon on the artwork" disabled={!on}>
-                    <Switch k="displaySCSmallIcon" />
-                </Row>
-                <Row
+                </SettingsItem>
+                <SettingsItem
+                    title="Show active effects"
+                    description="Adds a line like “Slowed + Reverb · 0.82×”."
+                    disabled={!on}
+                >
+                    <Toggle k="discordShowEffects" />
+                </SettingsItem>
+                <SettingsItem title="Keep it up while paused" disabled={!on}>
+                    <Toggle k="displayWhenIdling" />
+                </SettingsItem>
+                <SettingsItem title="SoundCloud icon on the artwork" disabled={!on}>
+                    <Toggle k="displaySCSmallIcon" />
+                </SettingsItem>
+                <SettingsItem
                     title="“Listen on SoundCloud” button"
-                    desc="Friends see it. Discord hides your own buttons from you."
+                    description="Friends see it. Discord hides your own buttons from you."
                     disabled={!on}
                 >
-                    <Switch k="displayButtons" />
-                </Row>
-                <Row
+                    <Toggle k="displayButtons" />
+                </SettingsItem>
+                <SettingsItem
                     title="Split “Artist - Title” uploads"
-                    desc="For reposts that put the artist in the title."
+                    description="For reposts that put the artist in the title."
                     disabled={!on}
                 >
-                    <Switch k="trackParserEnabled" />
-                </Row>
-            </Group>
-            <Group title="Advanced">
-                <Row
+                    <Toggle k="trackParserEnabled" />
+                </SettingsItem>
+            </SettingsGroup>
+            <SettingsGroup title="Advanced">
+                <SettingsItem
                     title="Application ID"
-                    desc={
+                    description={
                         <>
                             Use your own app from the{' '}
-                            <a onClick={() => openExternal('https://discord.com/developers/applications')}>
-                                developer portal
-                            </a>
-                            . Leave empty for the default.
+                            <Link href="https://discord.com/developers/applications">developer portal</Link>. Leave
+                            empty for the default.
                         </>
                     }
                     disabled={!on}
                 >
-                    <Text k="discordClientId" placeholder="Default" width="200px" />
-                </Row>
-            </Group>
+                    <Text k="discordClientId" placeholder="Default" />
+                </SettingsItem>
+            </SettingsGroup>
         </>
     );
 }
@@ -428,37 +488,44 @@ function LastFm() {
     const on = !!settings.value.lastFmEnabled;
     const connected = !!settings.value.lastFmConnected;
     return (
-        <Group>
-            <Row title="Scrobble to Last.fm">
-                <Switch k="lastFmEnabled" />
-            </Row>
-            <Row
+        <SettingsGroup title="Scrobbling">
+            <SettingsItem title="Scrobble to Last.fm">
+                <Toggle k="lastFmEnabled" />
+            </SettingsItem>
+            <SettingsItem
                 title="API key"
-                desc={
+                description={
                     <>
                         Make one at{' '}
-                        <a onClick={() => openExternal('https://www.last.fm/api/account/create')}>
-                            last.fm/api/account/create
-                        </a>
-                        . No callback URL needed.
+                        <Link href="https://www.last.fm/api/account/create">last.fm/api/account/create</Link>. No
+                        callback URL needed.
                     </>
                 }
                 disabled={!on}
             >
                 <Text k="lastFmApiKey" placeholder="API key" />
-            </Row>
-            <Row title="Shared secret" disabled={!on}>
+            </SettingsItem>
+            <SettingsItem title="Shared secret" disabled={!on}>
                 <Text k="lastFmSecret" placeholder="Shared secret" secret />
-            </Row>
-            <Row title="Account" desc={connected ? 'Connected.' : 'Not connected yet.'} disabled={!on}>
+            </SettingsItem>
+            <SettingsItem
+                title="Account"
+                description={
+                    <Status
+                        status={connected ? 'Connected' : 'Not connected'}
+                        color={connected ? 'green' : 'gray'}
+                        size="small"
+                    />
+                }
+                disabled={!on}
+            >
                 {connected ? (
-                    <button type="button" class="btn danger" onClick={() => native.invoke('lastfm:disconnect')}>
+                    <Button variant="destructive" size="sm" onClick={() => native.invoke('lastfm:disconnect')}>
                         Disconnect
-                    </button>
+                    </Button>
                 ) : (
-                    <button
-                        type="button"
-                        class="btn"
+                    <Button
+                        size="sm"
                         onClick={async () => {
                             const res = await native.invoke<{ ok: boolean; error?: string }>('lastfm:connect');
                             if (!res.ok) toast(res.error ?? 'Last.fm connection was cancelled', 'error');
@@ -466,50 +533,53 @@ function LastFm() {
                         }}
                     >
                         Connect
-                    </button>
+                    </Button>
                 )}
-            </Row>
-        </Group>
+            </SettingsItem>
+        </SettingsGroup>
     );
 }
 
 function Webhooks() {
     const on = !!settings.value.webhookEnabled;
     return (
-        <Group>
-            <Row title="Send tracks to a webhook" desc="Posts the track as JSON once playback passes the threshold.">
-                <Switch k="webhookEnabled" />
-            </Row>
-            <Row title="URL" desc="Discord webhooks work." disabled={!on}>
-                <Text k="webhookUrl" placeholder="https://" />
-            </Row>
-            <Row title="Send after" disabled={!on}>
+        <SettingsGroup title="Webhook">
+            <SettingsItem
+                title="Send tracks to a webhook"
+                description="Posts the track as JSON once playback passes the threshold."
+            >
+                <Toggle k="webhookEnabled" />
+            </SettingsItem>
+            <SettingsItem title="URL" description="Discord webhooks work." disabled={!on}>
+                <Text k="webhookUrl" placeholder="https://" class="w-72" />
+            </SettingsItem>
+            <SettingsItem title="Send after" description="How much of the track has to play first." disabled={!on}>
                 <Range k="webhookTriggerPercentage" min={1} max={100} step={1} format={(v) => `${v}%`} />
-            </Row>
-        </Group>
+            </SettingsItem>
+        </SettingsGroup>
     );
 }
 
 function Proxy() {
     const on = !!settings.value.proxyEnabled;
     return (
-        <Group>
-            <Row title="Use an HTTP proxy" desc="Covers the SoundCloud API, streams and artwork.">
-                <Switch k="proxyEnabled" />
-            </Row>
-            <Row title="Host" disabled={!on}>
+        <SettingsGroup title="HTTP proxy">
+            <SettingsItem title="Use an HTTP proxy" description="Covers the SoundCloud API, streams and artwork.">
+                <Toggle k="proxyEnabled" />
+            </SettingsItem>
+            <SettingsItem title="Host" disabled={!on}>
                 <Text k="proxyHost" placeholder="127.0.0.1" />
-            </Row>
-            <Row title="Port" disabled={!on}>
-                <Text k="proxyPort" placeholder="8080" width="110px" />
-            </Row>
-            <Row title="Username" disabled={!on}>
+            </SettingsItem>
+            <SettingsItem title="Port" disabled={!on}>
+                <Text k="proxyPort" placeholder="8080" class="w-28" />
+            </SettingsItem>
+            <SettingsItem title="Username" disabled={!on}>
                 <Text k="proxyUser" placeholder="Optional" />
-            </Row>
-            <Row title="Password" disabled={!on}>
+            </SettingsItem>
+            <SettingsItem title="Password" disabled={!on}>
                 <Text k="proxyPassword" placeholder="Optional" secret />
-            </Row>
-        </Group>
+            </SettingsItem>
+        </SettingsGroup>
     );
 }
 
@@ -521,149 +591,133 @@ function Account() {
     );
     return (
         <>
-            <Group title="SoundCloud">
+            <SettingsGroup title="SoundCloud">
                 {s.me ? (
-                    <div class="account-row">
-                        <Artwork src={avatar(s.me, 't120x120')} round />
-                        <div class="row-text">
-                            <div class="row-title">{s.me.username}</div>
-                            <div class="row-desc">
-                                <Clickable onClick={() => openExternal(s.me!.permalink_url)}>
-                                    {s.me.permalink_url.replace('https://', '')}
-                                </Clickable>
-                            </div>
+                    <div class="flex items-center gap-x-4 px-5 py-4">
+                        <Avatar name={s.me.username} src={avatar(s.me, 't120x120')} class="size-10" />
+                        <div class="flex min-w-0 flex-1 flex-col gap-y-0.5">
+                            <span class="truncate text-sm text-black dark:text-white">{s.me.username}</span>
+                            <a
+                                class="w-fit cursor-pointer truncate text-sm text-gray-500 hover:text-black hover:underline dark:text-polar-500 dark:hover:text-white"
+                                onClick={() => openExternal(s.me!.permalink_url)}
+                            >
+                                {s.me.permalink_url.replace('https://', '')}
+                            </a>
                         </div>
-                        <button type="button" class="btn danger" onClick={() => signOut()}>
+                        <Button variant="secondary" size="sm" onClick={() => signOut()}>
                             Sign out
-                        </button>
+                        </Button>
                     </div>
                 ) : (
-                    <Row
+                    <SettingsItem
                         title="Not signed in"
-                        desc="Browse and play anything; sign in for your feed, likes and library."
+                        description="Browse and play anything; sign in for your feed, likes and library."
                     >
-                        <button type="button" class="btn primary" onClick={() => signIn()}>
+                        <Button size="sm" onClick={() => signIn()}>
                             Sign in
-                        </button>
-                    </Row>
+                        </Button>
+                    </SettingsItem>
                 )}
-            </Group>
-            <Group title="Accounts on this PC">
+            </SettingsGroup>
+            <SettingsGroup
+                title="Accounts on this PC"
+                description="Each account keeps its own login; switching restarts the app."
+            >
                 {accounts.data?.accounts.map((a) => (
-                    <div class="row" key={a.id}>
-                        <div class="row-text">
-                            <div class="row-title">{a.name}</div>
-                            <div class="row-desc">{a.id === 'default' ? 'Main profile' : 'Separate login'}</div>
-                        </div>
+                    <SettingsItem
+                        key={a.id}
+                        title={a.name}
+                        description={a.id === 'default' ? 'Main profile' : 'Separate login'}
+                    >
                         {a.id === accounts.data!.currentAccountId ? (
-                            <span class="tag on">Current</span>
+                            <Status status="Current" color="green" size="small" />
                         ) : (
-                            <button type="button" class="btn" onClick={() => native.send('accounts:switch', a.id)}>
+                            <Button variant="secondary" size="sm" onClick={() => native.send('accounts:switch', a.id)}>
                                 Switch
-                            </button>
+                            </Button>
                         )}
-                    </div>
+                    </SettingsItem>
                 ))}
-                <Row title="Add another account" desc="Restarts with a fresh login; switch back any time.">
-                    <button type="button" class="btn" onClick={() => native.send('accounts:add')}>
-                        <Icon name="plus" /> Add
-                    </button>
-                </Row>
-            </Group>
+                <SettingsItem
+                    title="Add another account"
+                    description="Restarts with a fresh login; switch back any time."
+                >
+                    <Button variant="secondary" size="sm" onClick={() => native.send('accounts:add')}>
+                        <Icon name="plus" class="size-3.5" /> Add
+                    </Button>
+                </SettingsItem>
+            </SettingsGroup>
         </>
     );
 }
 
 function Shortcuts() {
-    const info = useAsync(
-        () => native.invoke<{ shortcuts: { description: string; accelerator: string }[] }>('app:info'),
-        [],
-    );
-    const pretty = (acc: string) =>
-        acc.replace('CommandOrControl', 'Ctrl').replace('ArrowLeft', '←').replace('ArrowRight', '→').split('+');
     const rows = [
-        { description: 'Play / pause', accelerator: 'Space' },
-        { description: 'Seek back / forward 5 s', accelerator: 'Shift+←' },
-        ...(info.data?.shortcuts ?? []).filter(
-            (s, i, all) => all.findIndex((x) => x.description === s.description) === i,
-        ),
+        { description: 'Play / pause', keys: ['Space'] },
+        { description: 'Seek back / forward 5 s', keys: ['Shift', '←', '→'] },
+        ...SHORTCUTS.map(({ description, keys }) => ({ description, keys })),
     ];
     return (
-        <Group>
-            <table class="kbd-table">
-                <tbody>
-                    {rows.map((s) => (
-                        <tr key={s.description}>
-                            <td>{s.description}</td>
-                            <td>
-                                {pretty(s.accelerator).map((k) => (
-                                    <kbd key={k}>{k}</kbd>
-                                ))}
-                            </td>
-                        </tr>
-                    ))}
-                </tbody>
-            </table>
-        </Group>
+        <SettingsGroup title="Keyboard">
+            {rows.map((r) => (
+                <div key={r.description} class="flex items-center justify-between gap-x-6 px-5 py-3">
+                    <span class="text-sm text-black dark:text-white">{r.description}</span>
+                    <span class="flex items-center gap-x-1">
+                        {r.keys.map((k) => (
+                            <Kbd key={k}>{k}</Kbd>
+                        ))}
+                    </span>
+                </div>
+            ))}
+        </SettingsGroup>
     );
 }
 
 function About() {
-    const info = useAsync(() => native.invoke<{ version: string; electron: string; chrome: string }>('app:info'), []);
+    const info = useAsync(() => native.invoke<{ version: string; engine: string; webview: string }>('app:info'), []);
     return (
-        <Group>
-            <div class="about-hero">
-                <Icon name="logo" />
-                <div>
-                    <h3>SoundCloud Client</h3>
-                    <p>
-                        v{info.data?.version ?? '?'} · Electron {info.data?.electron ?? '?'} · Chromium{' '}
-                        {info.data?.chrome ?? '?'}
-                    </p>
+        <SettingsGroup title="SoundCloud Client">
+            <div class="flex items-center gap-x-4 px-5 py-5">
+                <div class="flex size-12 items-center justify-center rounded-xl bg-black text-white dark:bg-white dark:text-black [&_svg]:size-7">
+                    <Icon name="logo" />
+                </div>
+                <div class="flex flex-col gap-y-1">
+                    <span class="text-sm text-black dark:text-white">Version {info.data?.version ?? '…'}</span>
+                    <span class="text-sm text-gray-500 dark:text-polar-400">
+                        Rust core on {info.data?.engine ?? 'Tauri'} · WebView {info.data?.webview ?? '…'}
+                    </span>
                 </div>
             </div>
-            <Row title="Source code">
-                <button type="button" class="btn" onClick={() => openExternal(REPO_URL)}>
-                    <Icon name="external" /> GitHub
-                </button>
-            </Row>
-        </Group>
+            <SettingsItem title="Source code" description="Built on Polar’s Orbit design system (Apache-2.0).">
+                <Button variant="secondary" size="sm" onClick={() => openExternal(REPO_URL)}>
+                    <Icon name="external" class="size-3.5" /> GitHub
+                </Button>
+            </SettingsItem>
+        </SettingsGroup>
     );
 }
+
+const SECTIONS: Record<SettingsSectionId, () => preact.JSX.Element> = {
+    general: General,
+    playback: Playback,
+    discord: Discord,
+    lastfm: LastFm,
+    webhooks: Webhooks,
+    proxy: Proxy,
+    account: Account,
+    shortcuts: Shortcuts,
+    about: About,
+};
 
 export function Settings() {
-    const section = (route.value.params?.section ?? 'general') as Section;
-    const go = (id: Section) => navigate({ name: 'settings', params: { section: id } });
-    const Page =
-        {
-            general: General,
-            playback: Playback,
-            discord: Discord,
-            lastfm: LastFm,
-            webhooks: Webhooks,
-            proxy: Proxy,
-            account: Account,
-            shortcuts: Shortcuts,
-            about: About,
-        }[section] ?? General;
-    const title = SECTIONS.find((s) => s.id === section)?.title ?? 'Settings';
+    const id = (route.value.params?.section ?? 'general') as SettingsSectionId;
+    const Section = SECTIONS[id] ?? General;
+    const title = SETTINGS_GROUPS.flatMap((g) => g.items).find((s) => s.id === id)?.title ?? 'Settings';
     return (
-        <div class="page settings-page">
-            <nav class="settings-nav">
-                <h1>Settings</h1>
-                {SECTIONS.map((s) => (
-                    <button type="button" key={s.id} class={s.id === section ? 'active' : ''} onClick={() => go(s.id)}>
-                        <Icon name={s.icon} />
-                        {s.title}
-                    </button>
-                ))}
-            </nav>
-            <div class="settings-body">
-                <h2>{title}</h2>
-                <Page />
+        <Page title={title} description={DESCRIPTIONS[id]}>
+            <div class="flex max-w-3xl flex-col gap-y-10">
+                <Section />
             </div>
-        </div>
+        </Page>
     );
 }
-
-export const settingFallback = setting;

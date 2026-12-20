@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sep-start"
+description = "Enables the sep_start command without any pre-configured scope."
+commands.allow = ["sep_start"]
+
+[[permission]]
+identifier = "deny-sep-start"
+description = "Denies the sep_start command without any pre-configured scope."
+commands.deny = ["sep_start"]

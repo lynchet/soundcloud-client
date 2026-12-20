@@ -49,7 +49,7 @@ export function toTrack(item: LocalItem): SCTrack {
         item.numericId,
         {
             id: item.id,
-            url: `app://client/local/${item.file}`,
+            url: `http://local.localhost/local/${item.file}`,
             peaks: item.peaks,
             kind: 'instrumental',
             sourceTrackId: item.sourceTrackId,

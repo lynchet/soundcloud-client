@@ -1,64 +1,52 @@
 import type { FxState } from '../../shared/fxTypes';
 import { FX_DEFAULTS } from '../../shared/fxTypes';
+import { blockLoudness, estimate, gainFor, integratedLoudness, LoudnessCache } from './loudness';
+import type { NormalizeMode } from './loudness';
 
-//   element ─► source ─► input ─┬─► delay ► direct ───────────────────────────────────────────────┐
-//                               └─► pitch ► bass ► low ► mid ► high ► treble ┬► dry ─► sum ► trim ► clip ► processed ─┤
-//                                                                            └► send ► convA/B ► wetA/B ─┘            │
-//   master volume ◄── output ◄──────────────────────────────────────────────────────────────────────────────────────┘
-//      └► destination; analysers (spectrum + glow) tap pre-volume
-// Bypass is a crossfade between `direct` and `processed`, so turning effects on/off never clicks.
-// `delay` matches the clipper's oversampling latency so the two paths don't comb while they overlap.
+// The signal path, in the order mastering chains and the big players run it: level the
+// track, shape it, limit last, then the volume knob.
+//
+//   element ► source ► level ─┬──────────────────────── direct ───────────────────────────┬► boosted ─┐
+//               │             │                                                           └► plain ───┤
+//               ▼             └► pitch ┬► dry ───────────┬► trim ┬► EQ, every band ► processed ► boosted │
+//        loudness meter                └► send ► reverb ─┘       └► EQ, cuts only  ► processed ► plain   ▼
+//                                                   output stage (boost relief, limiter) ► volume ► speakers
+//
+// - `level` is volume normalisation. It comes first, so the room made by turning a loud
+//   track down is there for the equalizer to use. (It used to come after the limiter: the
+//   boost was squashed at full scale first and the result turned down afterwards.)
+// - The equalizer runs twice: once as set, once with only its cuts. The output stage gets
+//   both, which lets it take back just what the boosts added when they don't fit, rather
+//   than turning the whole song down (see limiter-worklet.js). Reverb sits before the
+//   equalizer; both are linear, so the order doesn't change the sound, and this way the
+//   two versions differ by the boosts alone.
+// - Bypass is a crossfade between `direct` and the processed pair, so switching effects
+//   never clicks. Everything goes through the one output stage, so the paths stay in step.
+// - The analysers (spectrum, glow) tap `boosted`: after effects, before the volume knob.
+//   The loudness meter taps `source`, so neither effects nor volume change what it reads.
 
 const dbToGain = (db: number) => Math.pow(10, db / 20);
+const gainToDb = (gain: number) => 20 * Math.log10(gain);
+
+/**
+ * Where shaped audio may peak (dBFS), measured between samples too. A track that is played
+ * as it is (no effects, not turned up) is only guarded at full scale, so it leaves the app
+ * bit for bit.
+ */
+const CEILING_DB = -1;
+
+const BANDS = [
+    { gain: 'bass', type: 'lowshelf', freq: 'bassFreq', q: null },
+    { gain: 'low', type: 'peaking', freq: 'lowFreq', q: 'lowQ' },
+    { gain: 'mid', type: 'peaking', freq: 'midFreq', q: 'midQ' },
+    { gain: 'high', type: 'peaking', freq: 'highFreq', q: 'highQ' },
+    { gain: 'treble', type: 'highshelf', freq: 'trebleFreq', q: null },
+] as const;
 
 function isNeutral(s: FxState): boolean {
     if (!s.enabled) return true;
     const eq = [s.bass, s.treble, s.low, s.mid, s.high, s.outputGain];
     return s.reverbMix < 0.005 && Math.abs(s.pitch) < 0.01 && eq.every((g) => Math.abs(g) < 0.05);
-}
-
-/** Latency (in frames) a 4x-oversampled WaveShaper adds, measured with an impulse. */
-async function shaperLatency(sampleRate: number, curve: Float32Array<ArrayBuffer>): Promise<number> {
-    const len = 1024;
-    const ctx = new OfflineAudioContext(1, len, sampleRate);
-    const impulse = ctx.createBuffer(1, len, sampleRate);
-    impulse.getChannelData(0)[0] = 0.25;
-    const src = ctx.createBufferSource();
-    src.buffer = impulse;
-    const shaper = ctx.createWaveShaper();
-    shaper.curve = curve;
-    shaper.oversample = '4x';
-    src.connect(shaper).connect(ctx.destination);
-    src.start();
-    const out = (await ctx.startRendering()).getChannelData(0);
-    let peak = 0;
-    for (let i = 1; i < out.length; i++) if (Math.abs(out[i]) > Math.abs(out[peak])) peak = i;
-    return peak;
-}
-
-function ramp(param: AudioParam, value: number, ctx: BaseAudioContext, tc = 0.03): void {
-    const t = ctx.currentTime;
-    try {
-        param.cancelAndHoldAtTime(t);
-        param.setTargetAtTime(value, t, tc);
-    } catch {
-        param.value = value;
-    }
-}
-
-function softClipCurve(): Float32Array<ArrayBuffer> {
-    // untouched below ~80% of full scale, then a tanh knee rounds peaks off
-    const n = 8192;
-    const range = 2;
-    const knee = 0.8;
-    const curve = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-        const a = ((i / (n - 1)) * 2 - 1) * range;
-        const m = Math.abs(a);
-        const y = m <= knee ? m : knee + (1 - knee) * Math.tanh((m - knee) / (1 - knee));
-        curve[i] = Math.sign(a) * y;
-    }
-    return curve;
 }
 
 function irKey(s: FxState, rate: number): string {
@@ -67,26 +55,43 @@ function irKey(s: FxState, rate: number): string {
     );
 }
 
+/** What the output stage is holding back right now. */
+export interface Reduction {
+    /** share of what the equalizer's boosts add that is being given back, 0 – 1 */
+    relief: number;
+    /** dB the limiter is holding the whole signal down */
+    limit: number;
+}
+
 export class AudioGraph {
-    readonly ctx: AudioContext;
+    readonly ctx: BaseAudioContext;
     readonly spectrum: AnalyserNode;
     readonly glow: AnalyserNode;
+    /** resolves once the worklets are in place (or have failed and been stood in for) */
+    readonly ready: Promise<void>;
+    /** seconds the output stage delays the sound */
+    latency = 0;
+    /** called when the output stage starts, changes or stops holding something back */
+    onReduction: ((r: Reduction) => void) | null = null;
+
+    /** the playing context; null when the chain is built offline to be measured */
+    private readonly live: AudioContext | null;
+    private readonly source: AudioNode;
     private readonly master: GainNode;
     private state: FxState = { ...FX_DEFAULTS };
 
-    private readonly input: GainNode;
-    private readonly directDelay: DelayNode;
+    private readonly level: GainNode;
     private readonly direct: GainNode;
-    private readonly processed: GainNode;
+    private readonly processed: [GainNode, GainNode];
+    private readonly boosted: GainNode;
+    private readonly plain: GainNode;
     private readonly trim: GainNode;
     private readonly pitchIn: GainNode;
     private readonly pitchOut: GainNode;
     private pitchNode: AudioWorkletNode | null = null;
-    private readonly bass: BiquadFilterNode;
-    private readonly low: BiquadFilterNode;
-    private readonly mid: BiquadFilterNode;
-    private readonly high: BiquadFilterNode;
-    private readonly treble: BiquadFilterNode;
+    private stage: AudioWorkletNode | null = null;
+    private readonly eq: BiquadFilterNode[];
+    private readonly eqCuts: BiquadFilterNode[];
     private readonly dry: GainNode;
     private readonly send: GainNode;
     private readonly convs: [ConvolverNode, ConvolverNode];
@@ -106,47 +111,66 @@ export class AudioGraph {
     private idleTimer: ReturnType<typeof setTimeout> | null = null;
     private readonly last = new Map<AudioParam, number>();
 
-    constructor(element: HTMLMediaElement) {
-        this.ctx = new AudioContext({ latencyHint: 'playback' });
+    // volume normalisation
+    private normMode: NormalizeMode = 'loud';
+    private readonly loudness = new LoudnessCache();
+    private trackId: string | null = null;
+    private blocks: number[] = [];
+    private audible = 0;
+    /** highest sample of the current track heard so far */
+    private peak = 0;
+    /** remembered loudness and peak of the current track, if it was played before */
+    private known: number | undefined;
+    private knownPeak: number | undefined;
+    private prior = this.loudness.typical();
+    private lastSaved = 0;
+    /** the normalisation gain in force, dB */
+    private levelDb = 0;
+    private meterPort: MessagePort | null = null;
+
+    constructor(element: HTMLMediaElement);
+    constructor(ctx: OfflineAudioContext, source: AudioNode);
+    constructor(first: HTMLMediaElement | OfflineAudioContext, node?: AudioNode) {
+        if (node) {
+            this.live = null;
+            this.ctx = first as OfflineAudioContext;
+            this.source = node;
+        } else {
+            this.live = new AudioContext({ latencyHint: 'playback' });
+            this.ctx = this.live;
+            this.source = this.live.createMediaElementSource(first as HTMLMediaElement);
+        }
         const ctx = this.ctx;
         const gain = (v: number) => {
             const g = ctx.createGain();
             g.gain.value = v;
             return g;
         };
-        const filter = (type: BiquadFilterType, freq: number, q?: number) => {
-            const f = ctx.createBiquadFilter();
-            f.type = type;
-            f.frequency.value = freq;
-            if (q !== undefined) f.Q.value = q;
-            return f;
-        };
-
         const s = this.state;
-        this.input = gain(1);
-        this.directDelay = ctx.createDelay(0.05);
+        const filters = () =>
+            BANDS.map((band) => {
+                const f = ctx.createBiquadFilter();
+                f.type = band.type;
+                f.frequency.value = s[band.freq];
+                if (band.q) f.Q.value = s[band.q];
+                return f;
+            });
+
+        this.level = gain(1);
         this.direct = gain(1);
-        this.processed = gain(0);
+        this.processed = [gain(0), gain(0)];
+        this.boosted = gain(1);
+        this.plain = gain(1);
         this.trim = gain(1);
         this.pitchIn = gain(1);
         this.pitchOut = gain(1);
-        this.bass = filter('lowshelf', s.bassFreq);
-        this.low = filter('peaking', s.lowFreq, s.lowQ);
-        this.mid = filter('peaking', s.midFreq, s.midQ);
-        this.high = filter('peaking', s.highFreq, s.highQ);
-        this.treble = filter('highshelf', s.trebleFreq);
+        this.eq = filters();
+        this.eqCuts = filters();
         this.dry = gain(1);
         this.send = gain(1);
         this.convs = [ctx.createConvolver(), ctx.createConvolver()];
         this.wets = [gain(0), gain(0)];
-        const sum = gain(1);
-        const clipIn = gain(0.5);
-        const clipper = ctx.createWaveShaper();
-        const curve = softClipCurve();
-        clipper.curve = curve;
-        clipper.oversample = '4x';
-        const output = gain(1);
-        this.master = gain(0.8);
+        this.master = gain(this.live ? 0.8 : 1);
         this.spectrum = ctx.createAnalyser();
         this.spectrum.fftSize = 2048;
         this.spectrum.smoothingTimeConstant = 0.78;
@@ -156,30 +180,79 @@ export class AudioGraph {
         this.glow.minDecibels = -90;
         this.glow.maxDecibels = -8;
 
-        const source = ctx.createMediaElementSource(element);
-        source.connect(this.input);
-        this.input.connect(this.directDelay).connect(this.direct).connect(output);
-        // input -> pitchIn is only connected while effects are engaged (see engage())
-        this.pitchIn.connect(this.pitchOut).connect(this.bass);
-        this.bass.connect(this.low).connect(this.mid).connect(this.high).connect(this.treble);
-        this.treble.connect(this.dry).connect(sum);
-        for (let i = 0; i < 2; i++) {
-            this.send.connect(this.convs[i]).connect(this.wets[i]).connect(sum);
-        }
-        // output trim sits before the clipper: cutting it makes headroom for EQ boosts,
-        // boosting it can't push past full scale
-        sum.connect(this.trim).connect(clipIn).connect(clipper).connect(this.processed).connect(output);
+        this.source.connect(this.level).connect(this.direct);
+        this.direct.connect(this.boosted);
+        this.direct.connect(this.plain);
+        // level -> pitchIn is only connected while effects are engaged (see engage())
+        this.pitchIn.connect(this.pitchOut).connect(this.dry);
+        const mix = gain(1);
+        this.dry.connect(mix);
+        for (let i = 0; i < 2; i++) this.send.connect(this.convs[i]).connect(this.wets[i]).connect(mix);
+        // output gain sits ahead of both equalizers, so cutting it makes room for boosts and
+        // raising it is something the limiter, not the boost relief, has to deal with
+        mix.connect(this.trim);
+        const through = (chain: BiquadFilterNode[], out: GainNode, sum: GainNode) => {
+            let at: AudioNode = this.trim;
+            for (const f of chain) at = at.connect(f);
+            at.connect(out).connect(sum);
+        };
+        through(this.eq, this.processed[0], this.boosted);
+        through(this.eqCuts, this.processed[1], this.plain);
         // both analysers tap before the volume knob so visuals don't fade with it
-        output.connect(this.spectrum);
-        output.connect(this.glow);
-        output.connect(this.master);
+        this.boosted.connect(this.spectrum);
+        this.boosted.connect(this.glow);
         this.master.connect(ctx.destination);
 
-        this.loadPitch();
+        this.ready = Promise.all([this.loadStage(), this.loadPitch(), this.loadMeter()]).then(() => undefined);
         this.apply(this.state);
-        shaperLatency(ctx.sampleRate, curve)
-            .then((frames) => (this.directDelay.delayTime.value = frames / ctx.sampleRate))
-            .catch(() => {});
+    }
+
+    /** The same chain on an offline context, to measure it with test signals (see `__app` in main.tsx). */
+    static async offline(ctx: OfflineAudioContext, source: AudioNode, fx: FxState, levelDb = 0): Promise<AudioGraph> {
+        const graph = new AudioGraph(ctx, source);
+        await graph.ready;
+        graph.levelDb = levelDb;
+        graph.level.gain.value = dbToGain(levelDb);
+        graph.apply(fx);
+        graph.updateStage();
+        return graph;
+    }
+
+    /**
+     * Puts the output stage between the two sums and the volume knob. Nothing reaches the
+     * speakers until it (or its stand-in) is connected, so nothing unguarded is ever heard.
+     */
+    private async loadStage(): Promise<void> {
+        const ctx = this.ctx;
+        try {
+            await ctx.audioWorklet.addModule('limiter-worklet.js');
+            const stage = new AudioWorkletNode(ctx, 'output-stage', {
+                numberOfInputs: 2,
+                numberOfOutputs: 1,
+                outputChannelCount: [2],
+                channelCount: 2,
+                channelCountMode: 'explicit',
+            });
+            stage.port.onmessage = (e: MessageEvent<{ latency?: number; relief?: number; limit?: number }>) => {
+                if (e.data.latency !== undefined) this.latency = e.data.latency;
+                else this.onReduction?.({ relief: e.data.relief ?? 0, limit: e.data.limit ?? 0 });
+            };
+            this.boosted.connect(stage, 0, 0);
+            this.plain.connect(stage, 0, 1);
+            stage.connect(this.master);
+            this.stage = stage;
+            this.updateStage();
+        } catch (error) {
+            // without worklets, the browser's compressor set as a limiter still beats clipping
+            console.warn('output stage unavailable, using the built-in compressor', error);
+            const stand = ctx.createDynamicsCompressor();
+            stand.threshold.value = -1.5;
+            stand.knee.value = 0;
+            stand.ratio.value = 20;
+            stand.attack.value = 0.001;
+            stand.release.value = 0.1;
+            this.boosted.connect(stand).connect(this.master);
+        }
     }
 
     private async loadPitch(): Promise<void> {
@@ -201,17 +274,125 @@ export class AudioGraph {
         }
     }
 
+    private async loadMeter(): Promise<void> {
+        if (!this.live) return;
+        try {
+            await this.ctx.audioWorklet.addModule('loudness-worklet.js');
+            const meter = new AudioWorkletNode(this.ctx, 'loudness-meter', {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                outputChannelCount: [1],
+                channelCount: 2,
+                channelCountMode: 'explicit',
+            });
+            meter.port.onmessage = (e: MessageEvent<[number, number]>) => this.onBlock(e.data[0], e.data[1]);
+            this.meterPort = meter.port;
+            // measures the source, before levelling, effects and volume, so none is undone by it
+            this.source.connect(meter);
+            // its output is silent; the connection keeps the node pulled every render quantum
+            meter.connect(this.ctx.destination);
+        } catch (error) {
+            console.warn('loudness meter unavailable', error);
+        }
+    }
+
+    /** Call when a different track starts; picks its starting gain from memory or a typical level. */
+    setTrack(id: string | null): void {
+        if (id === this.trackId) return;
+        this.remember();
+        this.trackId = id;
+        this.blocks = [];
+        this.audible = 0;
+        this.peak = 0;
+        this.lastSaved = 0;
+        this.meterPort?.postMessage('reset');
+        this.known = id ? this.loudness.get(id) : undefined;
+        this.knownPeak = id ? this.loudness.peak(id) : undefined;
+        this.prior = this.known ?? this.loudness.typical();
+        this.updateNorm(0.05);
+    }
+
+    setNormalize(mode: NormalizeMode): void {
+        if (mode === this.normMode) return;
+        this.normMode = mode;
+        this.updateNorm(0.3);
+    }
+
+    private onBlock(meanSquare: number, peak: number): void {
+        this.blocks.push(meanSquare);
+        if (peak > this.peak) this.peak = peak;
+        if (blockLoudness(meanSquare) > -70) this.audible++;
+        if (this.blocks.length % 5 === 0) this.updateNorm(1.5);
+        if (this.audible - this.lastSaved >= 100) this.remember();
+    }
+
+    private measured(): number | null {
+        return this.audible >= 30 ? integratedLoudness(this.blocks) : null;
+    }
+
+    /** The track's highest peak in dBFS: what was heard this time or remembered, whichever is higher. */
+    private peakDb(): number | undefined {
+        const peak = Math.max(this.peak, this.knownPeak === undefined ? 0 : dbToGain(this.knownPeak));
+        return peak > 0 ? gainToDb(peak) : undefined;
+    }
+
+    private updateNorm(tc: number): void {
+        // a remembered track keeps its value until much of it has been heard again (it may
+        // have been seeked into a quiet part); a new one moves to its measurement over ~15 s
+        const heard = this.known === undefined ? this.audible : Math.max(0, this.audible - 300);
+        const lufs = estimate(this.prior, this.measured(), heard);
+        this.levelDb = gainFor(this.normMode, lufs, this.peakDb());
+        this.set(this.level.gain, dbToGain(this.levelDb), tc);
+        this.updateStage();
+    }
+
+    private remember(): void {
+        const m = this.measured();
+        if (!this.trackId || m === null || this.audible < 100) return;
+        this.loudness.set(this.trackId, m, this.peakDb());
+        this.lastSaved = this.audible;
+    }
+
+    /**
+     * Shaped audio (effects on, or a track turned up) is limited at -1 dBFS with peaks
+     * measured between samples. A track played as it is can't exceed what it already
+     * was, so the stage only guards full scale and otherwise passes it untouched.
+     */
+    private updateStage(): void {
+        if (!this.stage) return;
+        const shaped = this.engaged || this.levelDb > 0;
+        const t = this.ctx.currentTime;
+        this.stage.parameters.get('ceiling')!.setValueAtTime(shaped ? CEILING_DB : 0, t);
+        this.stage.parameters.get('truePeak')!.setValueAtTime(shaped ? 1 : 0, t);
+    }
+
     private pitchRatio(): number {
         return this.state.enabled ? Math.pow(2, this.state.pitch / 12) : 1;
     }
 
+    private sleepTimer: ReturnType<typeof setTimeout> | null = null;
+
     resume(): void {
-        if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+        if (this.sleepTimer) clearTimeout(this.sleepTimer);
+        this.sleepTimer = null;
+        if (this.live && this.live.state !== 'running') this.live.resume().catch(() => {});
+    }
+
+    /**
+     * Paused for a few seconds: the audio thread stops altogether, so a paused player costs
+     * nothing. A quick pause and play doesn't get that far; playing again wakes it first.
+     */
+    sleepSoon(): void {
+        if (!this.live || this.sleepTimer) return;
+        this.sleepTimer = setTimeout(() => {
+            this.sleepTimer = null;
+            if (this.live?.state === 'running') this.live.suspend().catch(() => {});
+        }, 5000);
     }
 
     setVolume(v: number): void {
         // perceptual curve so the slider feels even
-        ramp(this.master.gain, Math.pow(Math.max(0, Math.min(1, v)), 1.8), this.ctx, 0.02);
+        this.ramp(this.master.gain, Math.pow(Math.max(0, Math.min(1, v)), 1.8), 0.02);
     }
 
     apply(next: FxState): void {
@@ -220,7 +401,9 @@ export class AudioGraph {
         const ctx = this.ctx;
         const neutral = isNeutral(s);
 
-        if (!neutral) {
+        if (!this.live) {
+            this.engage(!neutral);
+        } else if (!neutral) {
             if (this.neutralTimer) clearTimeout(this.neutralTimer);
             this.neutralTimer = null;
             this.engage(true);
@@ -242,19 +425,16 @@ export class AudioGraph {
             this.last.set(ratio, this.pitchRatio());
         }
 
-        this.set(this.bass.gain, s.bass);
-        this.set(this.bass.frequency, s.bassFreq, 0.05);
-        this.set(this.low.gain, s.low);
-        this.set(this.low.frequency, s.lowFreq, 0.05);
-        this.set(this.low.Q, s.lowQ, 0.05);
-        this.set(this.mid.gain, s.mid);
-        this.set(this.mid.frequency, s.midFreq, 0.05);
-        this.set(this.mid.Q, s.midQ, 0.05);
-        this.set(this.high.gain, s.high);
-        this.set(this.high.frequency, s.highFreq, 0.05);
-        this.set(this.high.Q, s.highQ, 0.05);
-        this.set(this.treble.gain, s.treble);
-        this.set(this.treble.frequency, s.trebleFreq, 0.05);
+        BANDS.forEach((band, i) => {
+            const db = s[band.gain];
+            this.set(this.eq[i].gain, db);
+            // the second equalizer is the first with its boosts left out
+            this.set(this.eqCuts[i].gain, Math.min(0, db));
+            for (const f of [this.eq[i], this.eqCuts[i]]) {
+                this.set(f.frequency, s[band.freq], 0.05);
+                if (band.q) this.set(f.Q, s[band.q], 0.05);
+            }
+        });
 
         const wantVerb = !neutral && s.reverbMix >= 0.005;
         this.set(this.dry.gain, wantVerb ? Math.cos(s.reverbMix * Math.PI * 0.5) : 1);
@@ -263,22 +443,44 @@ export class AudioGraph {
             this.verbOffTimer = null;
             if (!this.verbOn) {
                 // the wets are silent here, so attaching the send can't click
-                this.treble.connect(this.send);
+                this.pitchOut.connect(this.send);
                 this.verbOn = true;
             }
-            if (this.irKeys[this.active]) ramp(this.wets[this.active].gain, this.wetLevel(), ctx);
-            this.scheduleImpulse();
+            if (!this.live) {
+                const key = irKey(s, ctx.sampleRate);
+                this.convs[0].buffer = this.impulse(key);
+                this.irKeys[0] = key;
+                this.wets[0].gain.value = this.wetLevel();
+            } else {
+                if (this.irKeys[this.active]) this.ramp(this.wets[this.active].gain, this.wetLevel());
+                this.scheduleImpulse();
+            }
         } else {
-            ramp(this.wets[0].gain, 0, ctx);
-            ramp(this.wets[1].gain, 0, ctx);
+            this.ramp(this.wets[0].gain, 0);
+            this.ramp(this.wets[1].gain, 0);
             if (this.verbOn && !this.verbOffTimer) {
                 this.verbOffTimer = setTimeout(() => {
                     this.verbOffTimer = null;
                     if (!this.verbOn || (!isNeutral(this.state) && this.state.reverbMix >= 0.005)) return;
-                    this.treble.disconnect(this.send);
+                    this.pitchOut.disconnect(this.send);
                     this.verbOn = false;
                 }, 400);
             }
+        }
+    }
+
+    /** Glides a param to a value; offline there is no time to glide over, so it is set outright. */
+    private ramp(param: AudioParam, value: number, tc = 0.03): void {
+        if (!this.live) {
+            param.value = value;
+            return;
+        }
+        const t = this.ctx.currentTime;
+        try {
+            param.cancelAndHoldAtTime(t);
+            param.setTargetAtTime(value, t, tc);
+        } catch {
+            param.value = value;
         }
     }
 
@@ -286,32 +488,36 @@ export class AudioGraph {
     private set(param: AudioParam, value: number, tc = 0.03): void {
         if (this.last.get(param) === value) return;
         this.last.set(param, value);
-        ramp(param, value, this.ctx, tc);
+        this.ramp(param, value, tc);
     }
 
     /**
      * Crossfades between the direct and processed paths. While bypassed, the effects
-     * chain is detached from the input so the worklet, filters and clipper idle.
+     * chain is detached from the input so the worklet, filters and reverb idle.
      */
     private engage(on: boolean): void {
         if (this.idleTimer) clearTimeout(this.idleTimer);
         this.idleTimer = null;
         if (on && !this.chainOn) {
-            this.input.connect(this.pitchIn);
+            this.level.connect(this.pitchIn);
             this.chainOn = true;
         }
         if (on !== this.engaged) {
             this.engaged = on;
-            ramp(this.direct.gain, on ? 0 : 1, this.ctx, 0.02);
-            ramp(this.processed.gain, on ? 1 : 0, this.ctx, 0.02);
+            this.ramp(this.direct.gain, on ? 0 : 1, 0.02);
+            for (const p of this.processed) this.ramp(p.gain, on ? 1 : 0, 0.02);
+            this.updateStage();
         }
         if (!on && this.chainOn) {
-            this.idleTimer = setTimeout(() => {
-                this.idleTimer = null;
-                if (this.engaged || !this.chainOn) return;
-                this.input.disconnect(this.pitchIn);
-                this.chainOn = false;
-            }, 400);
+            this.idleTimer = setTimeout(
+                () => {
+                    this.idleTimer = null;
+                    if (this.engaged || !this.chainOn) return;
+                    this.level.disconnect(this.pitchIn);
+                    this.chainOn = false;
+                },
+                this.live ? 400 : 0,
+            );
         }
     }
 
@@ -335,8 +541,8 @@ export class AudioGraph {
             const idle = 1 - this.active;
             this.convs[idle].buffer = this.impulse(key);
             this.irKeys[idle] = key;
-            ramp(this.wets[this.active].gain, 0, this.ctx, 0.06);
-            ramp(this.wets[idle].gain, this.wetLevel(), this.ctx, 0.06);
+            this.ramp(this.wets[this.active].gain, 0, 0.06);
+            this.ramp(this.wets[idle].gain, this.wetLevel(), 0.06);
             this.active = idle;
             this.fadeUntil = this.ctx.currentTime + 0.35;
             if (irKey(this.state, this.ctx.sampleRate) !== key) this.scheduleImpulse();

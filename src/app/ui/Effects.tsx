@@ -1,12 +1,15 @@
+import { effect } from '@preact/signals';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { FxState } from '../../shared/fxTypes';
 import { applyPreset, fxActivePreset, fxPresets, fxState, isFxNeutral, pushFx, resetFx, setFxDragging } from '../fx';
 import { player } from '../player/player';
 import { setPanel, setting } from '../state';
 import { clamp } from '../util';
-import { IconButton } from './common';
+import type { ComponentChildren } from 'preact';
+import { PanelHeader } from './common';
+import { Button, cn, SegmentedControl, Switch } from './orbit';
 
-const GAIN_MAX = 24;
+const GAIN_MAX = 12;
 const Q_RANGE: [number, number] = [0.3, 8];
 
 interface Band {
@@ -70,9 +73,9 @@ const fmtDb = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(Math.abs(v) % 1 ? 1
 
 function fill(value: number, min: number, max: number, bipolar: boolean) {
     const pos = ((value - min) / (max - min)) * 100;
-    if (!bipolar) return { '--fill-from': '0%', '--fill-to': `${pos}%` };
+    if (!bipolar) return { '--from': '0%', '--to': `${pos}%` };
     const zero = ((0 - min) / (max - min)) * 100;
-    return { '--fill-from': `${Math.min(zero, pos)}%`, '--fill-to': `${Math.max(zero, pos)}%` };
+    return { '--from': `${Math.min(zero, pos)}%`, '--to': `${Math.max(zero, pos)}%` };
 }
 
 function Slider({
@@ -99,7 +102,7 @@ function Slider({
     return (
         <input
             type="range"
-            class={vertical ? 'vslider' : 'slider'}
+            class={cn('range', vertical && 'vertical h-28')}
             aria-label={label}
             min={min}
             max={max}
@@ -116,13 +119,39 @@ function Slider({
     );
 }
 
-function Row({ label, children, value }: { label: string; children: preact.ComponentChildren; value: string }) {
+function Row({ label, children, value }: { label: string; children: ComponentChildren; value: string }) {
     return (
-        <div class="fx-row">
-            <label>{label}</label>
+        <div class="grid grid-cols-[64px_minmax(0,1fr)_52px] items-center gap-x-3">
+            <label class="text-xs text-gray-500 dark:text-polar-400">{label}</label>
             {children}
-            <output>{value}</output>
+            <output class="text-right text-xs text-black tabular-nums dark:text-white">{value}</output>
         </div>
+    );
+}
+
+/** One effect: a title with its value, and the controls in Polar's bordered box. */
+function FxGroup({
+    title,
+    value,
+    action,
+    children,
+}: {
+    title: string;
+    value?: string;
+    action?: ComponentChildren;
+    children: ComponentChildren;
+}) {
+    return (
+        <section class="flex flex-col gap-y-3">
+            <div class="flex min-h-8 items-center justify-between gap-x-3">
+                <h3 class="text-sm text-black dark:text-white">{title}</h3>
+                {value && <output class="text-sm text-gray-500 tabular-nums dark:text-polar-400">{value}</output>}
+                {action}
+            </div>
+            <div class="flex flex-col gap-y-4 rounded-xl border border-gray-200 p-4 dark:border-polar-800">
+                {children}
+            </div>
+        </section>
     );
 }
 
@@ -145,7 +174,7 @@ function DragValue({
     };
     return (
         <div
-            class="drag-val"
+            class="cursor-ns-resize rounded-md px-1.5 py-0.5 text-center text-[10px] text-gray-500 tabular-nums transition-colors select-none hover:bg-gray-100 hover:text-black dark:text-polar-400 dark:hover:bg-polar-800 dark:hover:text-white"
             title={title}
             onWheel={(e) => {
                 e.preventDefault();
@@ -181,16 +210,19 @@ function DragValue({
 
 const F_MIN = 30;
 const F_MAX = 16000;
-const DB_RANGE = 24;
+const DB_RANGE = 15;
 
 function Scope() {
     const canvas = useRef<HTMLCanvasElement>(null);
     const [hover, setHoverState] = useState<Band | null>(null);
     // the draw loop reads the ref, so hovering doesn't tear down and rebuild the scope
     const hoverRef = useRef<Band | null>(null);
+    // draws a frame when something changed; set up by the effect below
+    const redraw = useRef<() => void>(() => {});
     const setHover = (band: Band | null) => {
         hoverRef.current = band;
         setHoverState(band);
+        redraw.current();
     };
     const drag = useRef<Band | null>(null);
     const showSpectrum = setting('fxSpectrum', true);
@@ -213,12 +245,52 @@ function Scope() {
         const bars = new Float32Array(48);
         let data: Uint8Array<ArrayBuffer> | null = null;
         let raf = 0;
+        let last = 0;
+        // colours change with the theme only; the curve only when a band does
+        let colors = { accent: '', text: '', grid: '', bg: '', bars: '' };
+        const readColors = () => {
+            const css = getComputedStyle(c);
+            const v = (name: string) => css.getPropertyValue(name).trim();
+            colors = {
+                accent: v('--scope-curve'),
+                text: v('--scope-dot'),
+                grid: v('--scope-grid'),
+                bg: v('--scope-bg'),
+                bars: v('--scope-bars'),
+            };
+        };
+        readColors();
+        let curveKey = '';
+        let curve = new Float32Array(points);
+        const response = (s: FxState) => {
+            const key = BANDS.map((b) => `${s[b.freqKey]}/${b.qKey ? s[b.qKey] : ''}/${s.enabled ? s[b.key] : 0}`).join(
+                ',',
+            );
+            if (key === curveKey) return curve;
+            curveKey = key;
+            curve = new Float32Array(points);
+            BANDS.forEach((band, i) => {
+                const f = filters[i];
+                f.frequency.value = s[band.freqKey];
+                if (band.qKey) f.Q.value = s[band.qKey];
+                f.gain.value = s.enabled ? s[band.key] : 0;
+                f.getFrequencyResponse(freqs, mag, phase);
+                for (let k = 0; k < points; k++) curve[k] += 20 * Math.log10(Math.max(mag[k], 1e-6));
+            });
+            return curve;
+        };
 
         const x = (f: number, w: number) => (Math.log(f / F_MIN) / Math.log(F_MAX / F_MIN)) * w;
         const y = (db: number, h: number) => h * 0.46 - (db / DB_RANGE) * h * 0.4;
 
-        const draw = () => {
-            raf = requestAnimationFrame(draw);
+        const draw = (now: number) => {
+            raf = 0;
+            // however fast the display refreshes, the scope needs no more than 60 frames a second
+            if (now - last < 1000 / 60 - 2) {
+                raf = requestAnimationFrame(draw);
+                return;
+            }
+            last = now;
             const s = fxState.value;
             const dpr = devicePixelRatio;
             const w = c.clientWidth;
@@ -230,11 +302,7 @@ function Scope() {
             }
             g.setTransform(dpr, 0, 0, dpr, 0, 0);
             g.clearRect(0, 0, w, h);
-            const css = getComputedStyle(c);
-            const accent = css.getPropertyValue('--accent').trim();
-            const text = css.getPropertyValue('--text').trim();
-            const grid = css.getPropertyValue('--divider').trim();
-            const bg = css.getPropertyValue('--bg').trim();
+            const { accent, text, grid, bg } = colors;
 
             g.strokeStyle = grid;
             g.lineWidth = 1;
@@ -256,7 +324,7 @@ function Scope() {
             }
             const nyquist = player.graph?.ctx.sampleRate ? player.graph.ctx.sampleRate / 2 : 24000;
             const bw = w / bars.length;
-            g.fillStyle = css.getPropertyValue('--spectrum').trim();
+            g.fillStyle = colors.bars;
             for (let b = 0; b < bars.length; b++) {
                 let peak = 0;
                 if (live && data) {
@@ -273,15 +341,7 @@ function Scope() {
             }
 
             // eq response
-            const total = new Float32Array(points);
-            BANDS.forEach((band, i) => {
-                const f = filters[i];
-                f.frequency.value = s[band.freqKey];
-                if (band.qKey) f.Q.value = s[band.qKey];
-                f.gain.value = s.enabled ? s[band.key] : 0;
-                f.getFrequencyResponse(freqs, mag, phase);
-                for (let k = 0; k < points; k++) total[k] += 20 * Math.log10(Math.max(mag[k], 1e-6));
-            });
+            const total = response(s);
             g.beginPath();
             for (let k = 0; k < points; k++) {
                 const px = (k / (points - 1)) * w;
@@ -307,7 +367,7 @@ function Scope() {
                 if (hot) {
                     const q = band.qKey ? `  Q ${s[band.qKey].toFixed(1)}` : '';
                     const label = `${band.name}  ${fmtHz(s[band.freqKey])} Hz  ${fmtDb(s[band.key])} dB${q}`;
-                    g.font = '450 10.5px Inter, sans-serif';
+                    g.font = '400 10px Inter, sans-serif';
                     const tw = g.measureText(label).width + 14;
                     const lx = clamp(hx - tw / 2, 4, w - tw - 4);
                     const ly = hy < 34 ? hy + 12 : hy - 30;
@@ -319,14 +379,39 @@ function Scope() {
                     g.fillText(label, lx + 7, ly + 14);
                 }
             }
+            // keep drawing only while something moves: the live spectrum, or bars still falling
+            if (live || bars.some((v) => v > 0.002)) raf = requestAnimationFrame(draw);
         };
-        raf = requestAnimationFrame(draw);
-        return () => cancelAnimationFrame(raf);
+        const request = () => {
+            if (!raf) raf = requestAnimationFrame(draw);
+        };
+        redraw.current = request;
+        // a change of settings, or playback starting, draws again
+        const unwatch = effect(() => {
+            void fxState.value;
+            void player.playing.value;
+            request();
+        });
+        const resized = new ResizeObserver(request);
+        resized.observe(c);
+        const themed = new MutationObserver(() => {
+            readColors();
+            request();
+        });
+        themed.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+        return () => {
+            cancelAnimationFrame(raf);
+            unwatch();
+            resized.disconnect();
+            themed.disconnect();
+            redraw.current = () => {};
+        };
     }, [showSpectrum]);
 
     const endDrag = () => {
         drag.current = null;
         setFxDragging(false);
+        redraw.current();
     };
 
     const pick = (e: PointerEvent | WheelEvent): Band | null => {
@@ -351,11 +436,12 @@ function Scope() {
 
     return (
         <div
-            class="fx-scope"
+            class="flex flex-col gap-y-1 rounded-xl border border-gray-200 p-2 pb-1.5 dark:border-polar-800"
             title="Drag a point to move a band, scroll on it to change its width, double-click to reset"
         >
             <canvas
                 ref={canvas}
+                class="block h-36 w-full"
                 style={{ cursor: hover ? 'move' : 'default' }}
                 onPointerMove={(e) => {
                     const ev = e as unknown as PointerEvent;
@@ -397,7 +483,7 @@ function Scope() {
                     pushFx({ [band.qKey]: Math.round(next * 100) / 100 } as Partial<FxState>);
                 }}
             />
-            <div class="fx-legend">
+            <div class="flex justify-between px-1 text-[9px] text-gray-400 tabular-nums dark:text-polar-600">
                 <span>30</span>
                 <span>100</span>
                 <span>300</span>
@@ -411,273 +497,289 @@ function Scope() {
 
 // ---------------------------------------------------------------- panel
 
+/**
+ * What the output stage is doing about a boost that doesn't fit, in words. It gives back
+ * part of the boost first (so only the boosted band is affected) and limits the whole
+ * signal only for what is left.
+ */
+function holdingBack(s: FxState, r: { relief: number; limit: number }): string | null {
+    const parts: string[] = [];
+    const boost = Math.max(0, s.bass, s.low, s.mid, s.high, s.treble);
+    if (s.enabled && boost > 0 && r.relief > 0.02) {
+        // the stage keeps a share of what the boost adds; turn that into dB of boost
+        const kept = 20 * Math.log10(1 + (1 - r.relief) * (Math.pow(10, boost / 20) - 1));
+        const eased = Math.round(boost - kept);
+        if (eased >= 1) parts.push(`boost eased ${eased} dB to fit`);
+    }
+    if (r.limit >= 1) parts.push(`limiting ${Math.round(r.limit)} dB`);
+    return parts.length ? parts.join(', ') : null;
+}
+
 export function Effects() {
     const s = fxState.value;
     const active = fxActivePreset.value;
     const neutral = isFxNeutral(s);
     const set = (patch: Partial<FxState>) => pushFx(patch);
+    const speedPick = [0.75, 0.8, 0.9, 1, 1.1, 1.25].find((v) => Math.abs(s.speed - v) < 0.001) ?? -1;
+    const pitchPick = [-5, -3, -2, 0, 2, 3].find((v) => Math.abs(s.pitch - v) < 0.001) ?? 99;
+    const held = holdingBack(s, player.reduction.value);
 
     return (
-        <div class={`fx ${s.enabled ? '' : 'off'}`}>
-            <div class="panel-head">
-                <div>
-                    <h2>Effects</h2>
-                    <div class={`fx-status ${!s.enabled ? '' : neutral ? 'idle' : 'live'}`}>
-                        <span class="dot" />
-                        {!s.enabled ? 'Off' : neutral ? 'On · nothing applied' : 'On'}
-                    </div>
-                </div>
-                <label class="switch" title="Effects on/off">
-                    <input
-                        type="checkbox"
-                        checked={s.enabled}
-                        onChange={(e) => set({ enabled: (e.target as HTMLInputElement).checked })}
-                    />
-                    <span />
-                </label>
-                <IconButton icon="x" label="Close" onClick={() => setPanel('none')} size="sm" />
-            </div>
-
-            <Scope />
-
-            <div class="fx-presets">
-                {fxPresets.value.map((p) => (
-                    <button
-                        type="button"
-                        key={p.id}
-                        class={`chip ${active === p.id ? 'active' : ''}`}
-                        onClick={() => applyPreset(p.id)}
-                    >
-                        {p.name}
-                    </button>
-                ))}
-            </div>
-
-            <section class="fx-card">
-                <header>
-                    <h3>Speed</h3>
-                    <output class="fx-big">{s.speed.toFixed(2)}×</output>
-                </header>
-                <Slider
-                    label="Speed"
-                    value={s.speed}
-                    min={0.5}
-                    max={1.5}
-                    step={0.01}
-                    onChange={(v) => set({ speed: v })}
-                    onReset={() => set({ speed: 1 })}
+        <div class="flex flex-col gap-y-6 p-6">
+            <PanelHeader title="Effects" onClose={() => setPanel('none')}>
+                <Switch checked={s.enabled} onChange={(v) => set({ enabled: v })} label="Effects on or off" />
+            </PanelHeader>
+            <p class="-mt-4 flex items-center gap-x-2 text-sm text-gray-500 dark:text-polar-400">
+                <span
+                    class={cn(
+                        'size-1.5 rounded-full',
+                        !s.enabled ? 'bg-gray-300 dark:bg-polar-600' : neutral ? 'bg-yellow-500' : 'bg-emerald-500',
+                    )}
                 />
-                <div class="fx-quick">
-                    {[0.75, 0.8, 0.9, 1, 1.1, 1.25].map((v) => (
-                        <button
-                            type="button"
-                            key={v}
-                            class={Math.abs(s.speed - v) < 0.001 ? 'active' : ''}
-                            onClick={() => set({ speed: v })}
+                {!s.enabled ? 'Off' : neutral ? 'On, nothing applied' : 'On'}
+                {held && <span class="text-gray-400 dark:text-polar-500">· {held}</span>}
+            </p>
+
+            <div class={cn('flex flex-col gap-y-6 transition-opacity', !s.enabled && 'opacity-50')}>
+                <Scope />
+
+                <div class="flex flex-wrap gap-2">
+                    {fxPresets.value.map((p) => (
+                        <Button
+                            key={p.id}
+                            size="sm"
+                            variant={active === p.id ? 'default' : 'secondary'}
+                            onClick={() => applyPreset(p.id)}
                         >
-                            {v.toFixed(2)}
-                        </button>
+                            {p.name}
+                        </Button>
                     ))}
                 </div>
-                <label class="row-toggle">
-                    <span>
-                        <strong>Pitch follows speed</strong>
-                        <small>Like a record: slower means lower.</small>
-                    </span>
-                    <span class="switch">
-                        <input
-                            type="checkbox"
+
+                <FxGroup title="Speed" value={`${s.speed.toFixed(2)}×`}>
+                    <Slider
+                        label="Speed"
+                        value={s.speed}
+                        min={0.5}
+                        max={1.5}
+                        step={0.01}
+                        onChange={(v) => set({ speed: v })}
+                        onReset={() => set({ speed: 1 })}
+                    />
+                    <SegmentedControl<number>
+                        size="sm"
+                        class="grid w-full grid-cols-6 [&>button]:px-0"
+                        value={speedPick}
+                        onChange={(v) => set({ speed: v })}
+                        options={[0.75, 0.8, 0.9, 1, 1.1, 1.25].map((v) => ({ value: v, label: v.toFixed(2) }))}
+                    />
+                    <div class="flex items-center justify-between gap-x-4">
+                        <div class="flex flex-col gap-y-0.5">
+                            <span class="text-sm text-black dark:text-white">Pitch follows speed</span>
+                            <span class="text-xs text-gray-500 dark:text-polar-500">
+                                Like a record: slower means lower.
+                            </span>
+                        </div>
+                        <Switch
                             checked={s.pitchFollowsSpeed}
-                            onChange={(e) => set({ pitchFollowsSpeed: (e.target as HTMLInputElement).checked })}
+                            onChange={(v) => set({ pitchFollowsSpeed: v })}
+                            label="Pitch follows speed"
                         />
-                        <span />
-                    </span>
-                </label>
-            </section>
+                    </div>
+                </FxGroup>
 
-            <section class="fx-card">
-                <header>
-                    <h3>Pitch</h3>
-                    <output class="fx-big">{fmtSt(s.pitch)}</output>
-                </header>
-                <Slider
-                    label="Pitch"
-                    value={s.pitch}
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    bipolar
-                    onChange={(v) => set({ pitch: v })}
-                    onReset={() => set({ pitch: 0 })}
-                />
-                <div class="fx-quick">
-                    {[-5, -3, -2, 0, 2, 3].map((v) => (
-                        <button
-                            type="button"
-                            key={v}
-                            class={Math.abs(s.pitch - v) < 0.001 ? 'active' : ''}
-                            onClick={() => set({ pitch: v })}
-                        >
-                            {v > 0 ? `+${v}` : v < 0 ? `−${-v}` : '0'}
-                        </button>
-                    ))}
-                </div>
-                <p class="fx-note">Changes the key without changing speed.</p>
-            </section>
-
-            <section class="fx-card">
-                <header>
-                    <h3>Reverb</h3>
-                </header>
-                <Row label="Mix" value={`${Math.round(s.reverbMix * 100)}%`}>
+                <FxGroup title="Pitch" value={fmtSt(s.pitch)}>
                     <Slider
-                        label="Reverb mix"
-                        value={Math.round(s.reverbMix * 100)}
-                        min={0}
-                        max={100}
-                        step={1}
-                        onChange={(v) => set({ reverbMix: v / 100 })}
-                        onReset={() => set({ reverbMix: 0 })}
-                    />
-                </Row>
-                <Row label="Size" value={`${s.reverbDecay.toFixed(1)} s`}>
-                    <Slider
-                        label="Reverb size"
-                        value={s.reverbDecay}
-                        min={0.4}
-                        max={8}
-                        step={0.1}
-                        onChange={(v) => set({ reverbDecay: v })}
-                        onReset={() => set({ reverbDecay: 2.8 })}
-                    />
-                </Row>
-                <Row label="Pre-delay" value={`${Math.round(s.reverbPreDelay)} ms`}>
-                    <Slider
-                        label="Pre-delay"
-                        value={s.reverbPreDelay}
-                        min={0}
-                        max={120}
-                        step={1}
-                        onChange={(v) => set({ reverbPreDelay: v })}
-                        onReset={() => set({ reverbPreDelay: 20 })}
-                    />
-                </Row>
-                <Row label="Tone" value={s.reverbTone < 0.34 ? 'Dark' : s.reverbTone < 0.67 ? 'Warm' : 'Bright'}>
-                    <Slider
-                        label="Reverb tone"
-                        value={Math.round(s.reverbTone * 100)}
-                        min={0}
-                        max={100}
-                        step={1}
-                        onChange={(v) => set({ reverbTone: v / 100 })}
-                        onReset={() => set({ reverbTone: 0.45 })}
-                    />
-                </Row>
-            </section>
-
-            <section class="fx-card">
-                <header>
-                    <h3>Equalizer</h3>
-                    <button
-                        type="button"
-                        class="link-btn"
-                        onClick={() =>
-                            set({
-                                bass: 0,
-                                low: 0,
-                                mid: 0,
-                                high: 0,
-                                treble: 0,
-                                ...Object.fromEntries(BANDS.map((b) => [b.freqKey, b.freqDefault])),
-                                ...Object.fromEntries(BANDS.filter((b) => b.qKey).map((b) => [b.qKey!, b.qDefault!])),
-                            })
-                        }
-                    >
-                        Flatten
-                    </button>
-                </header>
-                <div class="eq">
-                    {BANDS.map((band) => {
-                        const g = s[band.key];
-                        return (
-                            <div class="eq-band" key={band.key}>
-                                <output class={Math.abs(g) >= 0.05 ? 'on' : ''}>{fmtDb(g)}</output>
-                                <Slider
-                                    label={`${band.name} gain`}
-                                    vertical
-                                    bipolar
-                                    value={g}
-                                    min={-GAIN_MAX}
-                                    max={GAIN_MAX}
-                                    step={0.5}
-                                    onChange={(v) => set({ [band.key]: v } as Partial<FxState>)}
-                                    onReset={() => set({ [band.key]: 0 } as Partial<FxState>)}
-                                />
-                                <div class="eq-name">{band.name}</div>
-                                <DragValue
-                                    text={fmtHz(s[band.freqKey])}
-                                    title="Frequency: scroll or drag, double-click to reset"
-                                    onStep={(dir) =>
-                                        set({
-                                            [band.freqKey]: Math.round(
-                                                clamp(
-                                                    s[band.freqKey] * Math.pow(2, dir / 12),
-                                                    band.range[0],
-                                                    band.range[1],
-                                                ),
-                                            ),
-                                        } as Partial<FxState>)
-                                    }
-                                    onReset={() => set({ [band.freqKey]: band.freqDefault } as Partial<FxState>)}
-                                />
-                                {band.qKey ? (
-                                    <DragValue
-                                        text={`Q ${s[band.qKey].toFixed(1)}`}
-                                        title="Width (Q): scroll or drag, double-click to reset"
-                                        onStep={(dir) =>
-                                            set({
-                                                [band.qKey!]:
-                                                    Math.round(
-                                                        clamp(
-                                                            s[band.qKey!] * Math.pow(1.15, dir),
-                                                            Q_RANGE[0],
-                                                            Q_RANGE[1],
-                                                        ) * 100,
-                                                    ) / 100,
-                                            } as Partial<FxState>)
-                                        }
-                                        onReset={() => set({ [band.qKey!]: band.qDefault! } as Partial<FxState>)}
-                                    />
-                                ) : (
-                                    <div class="drag-val ghost">shelf</div>
-                                )}
-                            </div>
-                        );
-                    })}
-                </div>
-            </section>
-
-            <section class="fx-card">
-                <header>
-                    <h3>Output</h3>
-                </header>
-                <Row label="Volume" value={`${s.outputGain > 0 ? '+' : ''}${s.outputGain.toFixed(1)} dB`}>
-                    <Slider
-                        label="Output volume"
-                        value={s.outputGain}
+                        label="Pitch"
+                        value={s.pitch}
                         min={-12}
                         max={12}
                         step={0.5}
                         bipolar
-                        onChange={(v) => set({ outputGain: v })}
-                        onReset={() => set({ outputGain: 0 })}
+                        onChange={(v) => set({ pitch: v })}
+                        onReset={() => set({ pitch: 0 })}
                     />
-                </Row>
-            </section>
+                    <SegmentedControl<number>
+                        size="sm"
+                        class="grid w-full grid-cols-6 [&>button]:px-0"
+                        value={pitchPick}
+                        onChange={(v) => set({ pitch: v })}
+                        options={[-5, -3, -2, 0, 2, 3].map((v) => ({
+                            value: v,
+                            label: v > 0 ? `+${v}` : v < 0 ? `−${-v}` : '0',
+                        }))}
+                    />
+                    <p class="text-xs text-gray-500 dark:text-polar-500">Changes the key without changing speed.</p>
+                </FxGroup>
 
-            <button type="button" class="btn block" onClick={() => resetFx()}>
-                Reset all effects
-            </button>
+                <FxGroup title="Reverb">
+                    <Row label="Mix" value={`${Math.round(s.reverbMix * 100)}%`}>
+                        <Slider
+                            label="Reverb mix"
+                            value={Math.round(s.reverbMix * 100)}
+                            min={0}
+                            max={100}
+                            step={1}
+                            onChange={(v) => set({ reverbMix: v / 100 })}
+                            onReset={() => set({ reverbMix: 0 })}
+                        />
+                    </Row>
+                    <Row label="Size" value={`${s.reverbDecay.toFixed(1)} s`}>
+                        <Slider
+                            label="Reverb size"
+                            value={s.reverbDecay}
+                            min={0.4}
+                            max={8}
+                            step={0.1}
+                            onChange={(v) => set({ reverbDecay: v })}
+                            onReset={() => set({ reverbDecay: 2.8 })}
+                        />
+                    </Row>
+                    <Row label="Pre-delay" value={`${Math.round(s.reverbPreDelay)} ms`}>
+                        <Slider
+                            label="Pre-delay"
+                            value={s.reverbPreDelay}
+                            min={0}
+                            max={120}
+                            step={1}
+                            onChange={(v) => set({ reverbPreDelay: v })}
+                            onReset={() => set({ reverbPreDelay: 20 })}
+                        />
+                    </Row>
+                    <Row label="Tone" value={s.reverbTone < 0.34 ? 'Dark' : s.reverbTone < 0.67 ? 'Warm' : 'Bright'}>
+                        <Slider
+                            label="Reverb tone"
+                            value={Math.round(s.reverbTone * 100)}
+                            min={0}
+                            max={100}
+                            step={1}
+                            onChange={(v) => set({ reverbTone: v / 100 })}
+                            onReset={() => set({ reverbTone: 0.45 })}
+                        />
+                    </Row>
+                </FxGroup>
+
+                <FxGroup
+                    title="Equalizer"
+                    action={
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() =>
+                                set({
+                                    bass: 0,
+                                    low: 0,
+                                    mid: 0,
+                                    high: 0,
+                                    treble: 0,
+                                    ...Object.fromEntries(BANDS.map((b) => [b.freqKey, b.freqDefault])),
+                                    ...Object.fromEntries(
+                                        BANDS.filter((b) => b.qKey).map((b) => [b.qKey!, b.qDefault!]),
+                                    ),
+                                })
+                            }
+                        >
+                            Flatten
+                        </Button>
+                    }
+                >
+                    <div class="grid grid-cols-5 gap-x-1">
+                        {BANDS.map((band) => {
+                            const g = s[band.key];
+                            return (
+                                <div class="flex flex-col items-center gap-y-2" key={band.key}>
+                                    <output
+                                        class={cn(
+                                            'text-[10px] tabular-nums',
+                                            Math.abs(g) >= 0.05
+                                                ? 'text-black dark:text-white'
+                                                : 'text-gray-400 dark:text-polar-600',
+                                        )}
+                                    >
+                                        {fmtDb(g)}
+                                    </output>
+                                    <Slider
+                                        label={`${band.name} gain`}
+                                        vertical
+                                        bipolar
+                                        value={g}
+                                        min={-GAIN_MAX}
+                                        max={GAIN_MAX}
+                                        step={0.5}
+                                        onChange={(v) => set({ [band.key]: v } as Partial<FxState>)}
+                                        onReset={() => set({ [band.key]: 0 } as Partial<FxState>)}
+                                    />
+                                    <div class="text-xs text-black dark:text-white">{band.name}</div>
+                                    <div class="flex flex-col items-center">
+                                        <DragValue
+                                            text={fmtHz(s[band.freqKey])}
+                                            title="Frequency: scroll or drag, double-click to reset"
+                                            onStep={(dir) =>
+                                                set({
+                                                    [band.freqKey]: Math.round(
+                                                        clamp(
+                                                            s[band.freqKey] * Math.pow(2, dir / 12),
+                                                            band.range[0],
+                                                            band.range[1],
+                                                        ),
+                                                    ),
+                                                } as Partial<FxState>)
+                                            }
+                                            onReset={() =>
+                                                set({ [band.freqKey]: band.freqDefault } as Partial<FxState>)
+                                            }
+                                        />
+                                        {band.qKey ? (
+                                            <DragValue
+                                                text={`Q ${s[band.qKey].toFixed(1)}`}
+                                                title="Width (Q): scroll or drag, double-click to reset"
+                                                onStep={(dir) =>
+                                                    set({
+                                                        [band.qKey!]:
+                                                            Math.round(
+                                                                clamp(
+                                                                    s[band.qKey!] * Math.pow(1.15, dir),
+                                                                    Q_RANGE[0],
+                                                                    Q_RANGE[1],
+                                                                ) * 100,
+                                                            ) / 100,
+                                                    } as Partial<FxState>)
+                                                }
+                                                onReset={() =>
+                                                    set({ [band.qKey!]: band.qDefault! } as Partial<FxState>)
+                                                }
+                                            />
+                                        ) : (
+                                            <div class="px-1.5 py-0.5 text-[10px] text-gray-400 dark:text-polar-600">
+                                                shelf
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </FxGroup>
+
+                <FxGroup title="Output">
+                    <Row label="Volume" value={`${s.outputGain > 0 ? '+' : ''}${s.outputGain.toFixed(1)} dB`}>
+                        <Slider
+                            label="Output volume"
+                            value={s.outputGain}
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            bipolar
+                            onChange={(v) => set({ outputGain: v })}
+                            onReset={() => set({ outputGain: 0 })}
+                        />
+                    </Row>
+                </FxGroup>
+
+                <Button variant="secondary" class="w-full" onClick={() => resetFx()}>
+                    Reset all effects
+                </Button>
+            </div>
         </div>
     );
 }

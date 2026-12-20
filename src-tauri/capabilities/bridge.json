@@ -1,0 +1,8 @@
+{
+    "$schema": "../gen/schemas/desktop-schema.json",
+    "identifier": "bridge",
+    "description": "SoundCloud pages (API bridge, sign-in, bot check) may only answer the app's requests",
+    "windows": ["bridge", "signin", "challenge"],
+    "remote": { "urls": ["https://soundcloud.com/*", "https://*.soundcloud.com/*"] },
+    "permissions": ["allow-bridge-reply", "allow-bridge-event"]
+}

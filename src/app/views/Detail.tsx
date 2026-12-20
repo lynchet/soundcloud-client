@@ -19,24 +19,32 @@ import { copyLink, ctx, loadPlaylist, openMenu, playlistMenu, playUser, startSta
 import { native } from '../native';
 import { art, artistName, avatar, compact, duration, longDuration, playlistArt, timeAgo, trackArt } from '../util';
 import { TrackList } from '../ui/TrackList';
-import { CardGrid, PlaylistCard, Shelf, UserCard } from '../ui/Cards';
-import {
-    Artwork,
-    Clickable,
-    Empty,
-    ErrorState,
-    IconButton,
-    PlayButton,
-    Section,
-    SkeletonCards,
-    SkeletonRows,
-    Spinner,
-    Tabs,
-} from '../ui/common';
+import { CardGrid, PlaylistCard, ShelfSection, UserCard } from '../ui/Cards';
+import { Artwork, Clickable, ErrorState, MetaLine, PageLoader, SkeletonCards, SkeletonRows } from '../ui/common';
 import { Icon } from '../ui/Icon';
+import { Avatar, Button, cn, EmptyState, IconButton, List, Page, Pill, Section, Tabs } from '../ui/orbit';
 import { Hero, RichText } from './shared';
 
 const openExternal = (url: string) => native.invoke('app:open-external', url);
+
+/** A bare round icon under a hero; it turns white when it is on. */
+function HeroIcon({
+    icon,
+    label,
+    onClick,
+    on,
+}: {
+    icon: string;
+    label: string;
+    onClick: (e: MouseEvent) => void;
+    on?: boolean;
+}) {
+    return <IconButton icon={icon} label={label} onClick={onClick} active={on} size="lg" />;
+}
+
+function Quiet({ children }: { children: string }) {
+    return <p class="text-sm text-gray-500 dark:text-polar-400">{children}</p>;
+}
 
 // ---------------------------------------------------------------- track
 
@@ -49,154 +57,183 @@ export function TrackPage() {
 
     if (t.error)
         return (
-            <div class="page">
+            <Page>
                 <ErrorState error={t.error} retry={t.reload} />
-            </div>
+            </Page>
         );
-    if (!t.data)
-        return (
-            <div class="page center">
-                <Spinner />
-            </div>
-        );
+    if (!t.data) return <PageLoader />;
     const track = t.data;
     const active = player.current.value?.id === track.id;
+    const playing = active && player.playing.value;
     const liked = likedTracks.value.has(track.id);
     const isMine = session.value.me?.id === track.user_id;
     const tags = (track.tag_list ?? '').match(/"[^"]+"|\S+/g)?.map((x) => x.replace(/"/g, '')) ?? [];
 
     return (
-        <div class="page detail">
+        <Page>
             <Hero
                 art={trackArt(track, 't500x500')}
-                kind={track.genre ? <span class="badge">{track.genre}</span> : 'Track'}
+                kind={
+                    <>
+                        <Pill>Track</Pill>
+                        {track.genre && <Pill>{track.genre}</Pill>}
+                        {track.policy === 'SNIP' && <Pill color="yellow">Preview</Pill>}
+                    </>
+                }
                 title={track.title}
+                subtitle={
+                    <Clickable class="hover:text-black dark:hover:text-white" onClick={() => to.user(track.user_id)}>
+                        {artistName(track)}
+                    </Clickable>
+                }
+                meta={
+                    <MetaLine
+                        items={[
+                            timeAgo(track.display_date || track.created_at),
+                            duration(track.full_duration ?? track.duration),
+                            <>
+                                <Icon name="play" /> {compact(track.playback_count)} plays
+                            </>,
+                            <>
+                                <Icon name="heart" /> {compact(track.likes_count)}
+                            </>,
+                        ]}
+                    />
+                }
                 actions={
                     <>
-                        <PlayButton
-                            size="xl"
-                            playing={active && player.playing.value}
+                        <Button
                             onClick={() =>
                                 active
                                     ? player.toggle()
                                     : player.playTrack(track, ctx.track(track), [track, ...(related.data ?? [])])
                             }
-                        />
-                        <IconButton
+                        >
+                            <Icon name={playing ? 'pause' : 'play'} filled class="size-3.5" />
+                            {playing ? 'Pause' : 'Play'}
+                        </Button>
+                        <Button variant="secondary" onClick={() => startStation(track)}>
+                            <Icon name="station" class="size-4" /> Start station
+                        </Button>
+                        <HeroIcon
                             icon={liked ? 'heartFill' : 'heart'}
                             label={liked ? 'Remove from likes' : 'Like'}
-                            class={liked ? 'liked' : ''}
+                            on={liked}
                             onClick={() => toggleTrackLike(track.id)}
-                            size="lg"
                         />
                         {!isMine && session.value.me && (
-                            <IconButton
+                            <HeroIcon
                                 icon="repost"
-                                label="Repost"
-                                active={reposted.value.has(track.id)}
+                                label={reposted.value.has(track.id) ? 'Remove repost' : 'Repost'}
+                                on={reposted.value.has(track.id)}
                                 onClick={() => toggleRepost(track.id)}
-                                size="lg"
                             />
                         )}
-                        <IconButton
-                            icon="station"
-                            label="Start station"
-                            onClick={() => startStation(track)}
-                            size="lg"
-                        />
-                        <IconButton icon="more" label="More" onClick={(e) => openMenu(e, trackMenu(track))} size="lg" />
+                        <HeroIcon icon="more" label="More" onClick={(e) => openMenu(e, trackMenu(track))} />
                     </>
                 }
-            >
-                <Clickable class="hero-user" onClick={() => to.user(track.user_id)}>
-                    <Artwork src={avatar(track.user, 't67x67')} round />
-                    {artistName(track)}
-                </Clickable>
-                <span>{timeAgo(track.display_date || track.created_at)}</span>
-                <span>{duration(track.full_duration ?? track.duration)}</span>
-                <span>
-                    <Icon name="play" /> {compact(track.playback_count)}
-                </span>
-                <span>
-                    <Icon name="heart" /> {compact(track.likes_count)}
-                </span>
-                {track.policy === 'SNIP' && <span class="badge">Preview</span>}
-            </Hero>
+            />
 
-            <div class="detail-grid">
-                <div class="detail-main">
-                    {track.description?.trim() && (
+            <div class="grid grid-cols-1 gap-10 @5xl:grid-cols-[minmax(0,1fr)_340px]">
+                <div class="flex min-w-0 flex-col gap-10">
+                    {(track.description?.trim() || tags.length > 0) && (
                         <Section title="About">
-                            <RichText text={track.description} onLink={openExternal} />
+                            {track.description?.trim() && <RichText text={track.description} onLink={openExternal} />}
+                            {tags.length > 0 && (
+                                <div class="flex flex-wrap gap-2">
+                                    {tags.slice(0, 12).map((tag) => (
+                                        <button
+                                            type="button"
+                                            key={tag}
+                                            class="cursor-pointer rounded-full bg-gray-100 px-3 py-1 text-xs text-gray-600 transition-colors hover:bg-gray-200 hover:text-black dark:bg-polar-800 dark:text-polar-300 dark:hover:bg-polar-700 dark:hover:text-white"
+                                            onClick={() => to.search(tag)}
+                                        >
+                                            #{tag}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
                         </Section>
                     )}
-                    {tags.length > 0 && (
-                        <div class="tags">
-                            {tags.slice(0, 12).map((tag) => (
-                                <button type="button" key={tag} class="chip" onClick={() => to.search(tag)}>
-                                    #{tag}
-                                </button>
-                            ))}
-                        </div>
-                    )}
-                    <Section title="Related tracks">
+                    <Section title="Related tracks" description="Picked by SoundCloud from listeners of this one.">
                         {related.loading ? (
                             <SkeletonRows count={5} />
                         ) : related.data?.length ? (
                             <TrackList tracks={related.data} context={ctx.related(track)} showIndex={false} />
                         ) : (
-                            <p class="muted">No related tracks.</p>
+                            <Quiet>No related tracks.</Quiet>
                         )}
                     </Section>
                 </div>
-                <aside class="detail-side">
+                <aside class="flex min-w-0 flex-col gap-10">
                     <Section title={`Comments${track.comment_count ? ` · ${compact(track.comment_count)}` : ''}`}>
                         {comments.loading && <SkeletonRows count={4} />}
-                        {comments.data && !comments.data.length && <p class="muted">No comments yet.</p>}
-                        <div class="comments">
-                            {comments.data?.map((c) => (
-                                <div class="comment" key={c.id}>
-                                    <button type="button" class="comment-avatar" onClick={() => to.user(c.user.id)}>
-                                        <Artwork src={avatar(c.user, 't67x67')} round />
-                                    </button>
-                                    <div>
-                                        <div class="comment-head">
-                                            <Clickable onClick={() => to.user(c.user.id)}>{c.user.username}</Clickable>
-                                            {c.timestamp !== null && (
-                                                <button
-                                                    type="button"
-                                                    class="comment-at"
-                                                    onClick={() =>
-                                                        active
-                                                            ? player.seek(c.timestamp!)
-                                                            : player.playTrack(track, ctx.track(track))
-                                                    }
+                        {comments.data && !comments.data.length && <Quiet>No comments yet.</Quiet>}
+                        {comments.data && comments.data.length > 0 && (
+                            <List>
+                                {comments.data.map((c) => (
+                                    <div class="flex gap-x-3 py-3" key={c.id}>
+                                        <button
+                                            type="button"
+                                            class="shrink-0 cursor-pointer"
+                                            onClick={() => to.user(c.user.id)}
+                                        >
+                                            <Avatar
+                                                name={c.user.username}
+                                                src={avatar(c.user, 't67x67')}
+                                                class="size-7"
+                                            />
+                                        </button>
+                                        <div class="flex min-w-0 flex-1 flex-col gap-y-1">
+                                            <div class="flex min-w-0 items-center gap-x-2 text-xs">
+                                                <Clickable
+                                                    class="truncate text-black dark:text-white"
+                                                    onClick={() => to.user(c.user.id)}
                                                 >
-                                                    {duration(c.timestamp)}
-                                                </button>
-                                            )}
-                                            <span class="muted">{timeAgo(c.created_at)}</span>
+                                                    {c.user.username}
+                                                </Clickable>
+                                                {c.timestamp !== null && (
+                                                    <button
+                                                        type="button"
+                                                        class="shrink-0 cursor-pointer rounded-full bg-gray-100 px-1.5 py-px text-[10px] text-gray-600 tabular-nums transition-colors hover:bg-gray-200 dark:bg-polar-700 dark:text-polar-300 dark:hover:bg-polar-600"
+                                                        onClick={() =>
+                                                            active
+                                                                ? player.seek(c.timestamp!)
+                                                                : player.playTrack(track, ctx.track(track))
+                                                        }
+                                                    >
+                                                        {duration(c.timestamp)}
+                                                    </button>
+                                                )}
+                                                <span class="ml-auto shrink-0 text-gray-400 dark:text-polar-600">
+                                                    {timeAgo(c.created_at)}
+                                                </span>
+                                            </div>
+                                            <div class="text-sm break-words text-gray-600 select-text dark:text-polar-300">
+                                                {c.body}
+                                            </div>
                                         </div>
-                                        <div class="comment-body">{c.body}</div>
                                     </div>
-                                </div>
-                            ))}
-                        </div>
+                                ))}
+                            </List>
+                        )}
                     </Section>
                     {inPlaylists.data && inPlaylists.data.length > 0 && (
                         <Section title="In playlists">
-                            <div class="mini-list">
+                            <div class="-mx-2 flex flex-col">
                                 {inPlaylists.data.slice(0, 5).map((p) => (
                                     <button
                                         type="button"
                                         key={p.id}
-                                        class="mini-item"
+                                        class="flex w-full cursor-pointer items-center gap-x-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-gray-50 dark:hover:bg-polar-800"
                                         onClick={() => to.playlist(p.id)}
                                     >
-                                        <Artwork src={playlistArt(p, 't67x67')} />
-                                        <span>
-                                            <strong>{p.title}</strong>
-                                            <small>{p.user?.username}</small>
+                                        <Artwork src={playlistArt(p, 't67x67')} class="size-9" />
+                                        <span class="flex min-w-0 flex-col">
+                                            <span class="truncate text-sm text-black dark:text-white">{p.title}</span>
+                                            <span class="truncate text-xs text-gray-500 dark:text-polar-500">
+                                                {p.user?.username}
+                                            </span>
                                         </span>
                                     </button>
                                 ))}
@@ -205,7 +242,7 @@ export function TrackPage() {
                     )}
                 </aside>
             </div>
-        </div>
+        </Page>
     );
 }
 
@@ -216,16 +253,11 @@ export function PlaylistPage() {
     const data = useAsync(() => loadPlaylist(id), [id]);
     if (data.error)
         return (
-            <div class="page">
+            <Page>
                 <ErrorState error={data.error} retry={data.reload} />
-            </div>
+            </Page>
         );
-    if (!data.data)
-        return (
-            <div class="page center">
-                <Spinner />
-            </div>
-        );
+    if (!data.data) return <PageLoader />;
     const { playlist, tracks } = data.data;
     const context = ctx.playlist(playlist);
     const isSystem = playlist.kind === 'system-playlist';
@@ -235,69 +267,71 @@ export function PlaylistPage() {
     const active = player.context.value?.label === playlist.title && player.playing.value;
 
     return (
-        <div class="page detail">
+        <Page>
             <Hero
                 art={playlistArt(playlist, 't500x500')}
-                kind={kind}
+                kind={<Pill>{kind}</Pill>}
                 title={playlist.title}
+                subtitle={
+                    playlist.user && (
+                        <Clickable
+                            class="hover:text-black dark:hover:text-white"
+                            onClick={() => to.user(playlist.user!.id)}
+                        >
+                            {playlist.user.username}
+                        </Clickable>
+                    )
+                }
+                meta={
+                    <MetaLine
+                        items={[
+                            playlist.short_description || (isSystem && playlist.description) || null,
+                            `${tracks.length} tracks`,
+                            total > 0 ? longDuration(total) : null,
+                            playlist.release_date ? String(new Date(playlist.release_date).getFullYear()) : null,
+                        ]}
+                    />
+                }
                 actions={
                     <>
-                        <PlayButton
-                            size="xl"
-                            playing={active}
+                        <Button
+                            disabled={!tracks.length}
                             onClick={() => (active ? player.toggle() : player.play(tracks, 0, context))}
-                        />
-                        <IconButton
-                            icon="shuffle"
-                            label="Shuffle play"
-                            size="lg"
+                        >
+                            <Icon name={active ? 'pause' : 'play'} filled class="size-3.5" />
+                            {active ? 'Pause' : 'Play'}
+                        </Button>
+                        <Button
+                            variant="secondary"
+                            disabled={!tracks.length}
                             onClick={() => {
                                 player.shuffle.value = true;
                                 player.play(tracks, Math.floor(Math.random() * tracks.length), context);
                             }}
-                        />
+                        >
+                            <Icon name="shuffle" class="size-4" /> Shuffle
+                        </Button>
                         {!isSystem && (
-                            <IconButton
+                            <HeroIcon
                                 icon={liked ? 'heartFill' : 'heart'}
                                 label={liked ? 'Remove from library' : 'Save to library'}
-                                class={liked ? 'liked' : ''}
+                                on={liked}
                                 onClick={() => togglePlaylistLike(playlist.id)}
-                                size="lg"
                             />
                         )}
-                        <IconButton
-                            icon="more"
-                            label="More"
-                            onClick={(e) => openMenu(e, playlistMenu(playlist))}
-                            size="lg"
-                        />
+                        <HeroIcon icon="more" label="More" onClick={(e) => openMenu(e, playlistMenu(playlist))} />
                     </>
                 }
-            >
-                {playlist.user && (
-                    <Clickable class="hero-user" onClick={() => to.user(playlist.user!.id)}>
-                        <Artwork src={avatar(playlist.user, 't67x67')} round />
-                        {playlist.user.username}
-                    </Clickable>
-                )}
-                {(playlist.short_description || (isSystem && playlist.description)) && (
-                    <span>{playlist.short_description || playlist.description}</span>
-                )}
-                <span>{tracks.length} tracks</span>
-                {total > 0 && <span>{longDuration(total)}</span>}
-                {playlist.release_date && <span>{new Date(playlist.release_date).getFullYear()}</span>}
-            </Hero>
+            />
             {!isSystem && playlist.description?.trim() && (
-                <div class="detail-desc">
-                    <RichText text={playlist.description} onLink={openExternal} />
-                </div>
+                <RichText text={playlist.description} onLink={openExternal} class="max-w-3xl" />
             )}
             {tracks.length ? (
                 <TrackList tracks={tracks} context={context} />
             ) : (
-                <Empty icon="listMusic" title="This playlist is empty" />
+                <EmptyState icon="listMusic" title="This playlist is empty" />
             )}
-        </div>
+        </Page>
     );
 }
 
@@ -316,12 +350,12 @@ function UserTracks({
 }) {
     const list = usePaged<SCTrack>(load, [depKey]);
     if (list.error && !list.items.length) return <ErrorState error={list.error} retry={list.reload} />;
-    if (!list.loading && !list.items.length) return <p class="muted">Nothing here yet.</p>;
+    if (!list.loading && !list.items.length) return <Quiet>Nothing here yet.</Quiet>;
     return (
-        <>
+        <div class="flex flex-col gap-y-3">
             <TrackList tracks={list.items} context={context} onEnd={list.hasMore ? list.more : undefined} />
             {list.loading && <SkeletonRows count={list.items.length ? 3 : 8} />}
-        </>
+        </div>
     );
 }
 
@@ -334,140 +368,134 @@ export function UserPage() {
 
     if (u.error)
         return (
-            <div class="page">
+            <Page>
                 <ErrorState error={u.error} retry={u.reload} />
-            </div>
+            </Page>
         );
-    if (!u.data)
-        return (
-            <div class="page center">
-                <Spinner />
-            </div>
-        );
+    if (!u.data) return <PageLoader />;
     const user = u.data;
     const isMe = session.value.me?.id === user.id;
     const followed = following.value.has(user.id);
     const banner = user.visuals?.visuals?.[0]?.visual_url;
     const context = ctx.user(user);
     const setTab = (t: UserTab) => to.user(user.id, t);
+    const long = (user.description?.length ?? 0) > 240;
 
     return (
-        <div class="page detail user">
+        <Page>
             <Hero
                 art={avatar(user, 't500x500')}
                 round
                 banner={banner ? art(banner, 'original') : undefined}
                 kind={
-                    <>
-                        {user.verified && (
-                            <span class="verified-label">
-                                <Icon name="verified" class="verified" /> Verified artist
-                            </span>
-                        )}
-                        {!user.verified && 'Profile'}
-                    </>
+                    user.verified ? (
+                        <Pill color="blue">
+                            <Icon name="verified" class="size-3.5" /> Verified artist
+                        </Pill>
+                    ) : (
+                        <Pill>Profile</Pill>
+                    )
                 }
                 title={user.username}
+                subtitle={
+                    [user.full_name, [user.city, user.country_code].filter(Boolean).join(', ')]
+                        .filter(Boolean)
+                        .join(' · ') || undefined
+                }
+                meta={
+                    <MetaLine
+                        items={[
+                            <>
+                                <span class="text-black dark:text-white">{compact(user.followers_count)}</span>{' '}
+                                followers
+                            </>,
+                            <>
+                                <span class="text-black dark:text-white">{compact(user.followings_count)}</span>{' '}
+                                following
+                            </>,
+                            <>
+                                <span class="text-black dark:text-white">{compact(user.track_count)}</span> tracks
+                            </>,
+                        ]}
+                    />
+                }
                 actions={
                     <>
-                        <PlayButton
-                            size="xl"
-                            playing={false}
-                            onClick={() => playUser(user)}
-                            label="Play popular tracks"
-                        />
+                        <Button onClick={() => playUser(user)}>
+                            <Icon name="play" filled class="size-3.5" /> Play popular
+                        </Button>
                         {!isMe && (
-                            <button
-                                type="button"
-                                class={`btn ${followed ? '' : 'primary'}`}
-                                onClick={() => toggleFollow(user.id)}
-                            >
-                                <Icon name={followed ? 'userCheck' : 'userPlus'} />
+                            <Button variant="secondary" onClick={() => toggleFollow(user.id)}>
+                                <Icon name={followed ? 'userCheck' : 'userPlus'} class="size-4" />
                                 {followed ? 'Following' : 'Follow'}
-                            </button>
+                            </Button>
                         )}
-                        <IconButton
-                            icon="link"
-                            label="Copy link"
-                            onClick={() => copyLink(user.permalink_url)}
-                            size="lg"
-                        />
-                        <IconButton
+                        <HeroIcon icon="link" label="Copy link" onClick={() => copyLink(user.permalink_url)} />
+                        <HeroIcon
                             icon="external"
                             label="Open on soundcloud.com"
                             onClick={() => openExternal(user.permalink_url)}
-                            size="lg"
                         />
                     </>
                 }
-            >
-                {user.full_name && <span>{user.full_name}</span>}
-                {(user.city || user.country_code) && (
-                    <span>{[user.city, user.country_code].filter(Boolean).join(', ')}</span>
-                )}
-                <span>
-                    <strong>{compact(user.followers_count)}</strong> followers
-                </span>
-                <span>
-                    <strong>{compact(user.followings_count)}</strong> following
-                </span>
-                <span>
-                    <strong>{compact(user.track_count)}</strong> tracks
-                </span>
-            </Hero>
+            />
 
             {user.description?.trim() && (
-                <div class={`detail-desc ${descOpen ? 'open' : ''}`}>
-                    <RichText text={user.description} onLink={openExternal} />
-                    {user.description.length > 240 && (
-                        <button type="button" class="link-btn" onClick={() => setDescOpen(!descOpen)}>
+                <div class="flex max-w-3xl flex-col items-start gap-y-2">
+                    <RichText
+                        text={user.description}
+                        onLink={openExternal}
+                        class={cn(long && !descOpen && 'line-clamp-4')}
+                    />
+                    {long && (
+                        <Button variant="ghost" size="sm" class="-ml-3" onClick={() => setDescOpen(!descOpen)}>
                             {descOpen ? 'Show less' : 'Show more'}
-                        </button>
+                        </Button>
                     )}
                 </div>
             )}
 
-            <Tabs<UserTab>
-                value={tab}
-                onChange={setTab}
-                options={[
-                    ['popular', 'Popular'],
-                    ['tracks', 'Tracks'],
-                    ['albums', 'Albums'],
-                    ['playlists', 'Playlists'],
-                    ['reposts', 'Reposts'],
-                    ['likes', 'Likes'],
-                ]}
-            />
-
-            {tab === 'popular' && (
-                <UserTracks
-                    depKey={`${user.id}:popular`}
-                    load={() => api.userTopTracks(user.id)}
-                    context={{ ...context, label: `${user.username}: popular` }}
+            <div class="flex flex-col gap-y-6">
+                <Tabs<UserTab>
+                    value={tab}
+                    onChange={setTab}
+                    options={[
+                        ['popular', 'Popular'],
+                        ['tracks', 'Tracks'],
+                        ['albums', 'Albums'],
+                        ['playlists', 'Playlists'],
+                        ['reposts', 'Reposts'],
+                        ['likes', 'Likes'],
+                    ]}
                 />
-            )}
-            {tab === 'tracks' && (
-                <UserTracks depKey={`${user.id}:tracks`} load={() => api.userTracks(user.id)} context={context} />
-            )}
-            {(tab === 'albums' || tab === 'playlists') && <UserSets userId={user.id} albums={tab === 'albums'} />}
-            {tab === 'reposts' && (
-                <UserReposts userId={user.id} context={{ ...context, label: `${user.username}: reposts` }} />
-            )}
-            {tab === 'likes' && (
-                <UserLikes userId={user.id} context={{ ...context, label: `${user.username}: likes` }} />
-            )}
+
+                {tab === 'popular' && (
+                    <UserTracks
+                        depKey={`${user.id}:popular`}
+                        load={() => api.userTopTracks(user.id)}
+                        context={{ ...context, label: `${user.username}: popular` }}
+                    />
+                )}
+                {tab === 'tracks' && (
+                    <UserTracks depKey={`${user.id}:tracks`} load={() => api.userTracks(user.id)} context={context} />
+                )}
+                {(tab === 'albums' || tab === 'playlists') && <UserSets userId={user.id} albums={tab === 'albums'} />}
+                {tab === 'reposts' && (
+                    <UserReposts userId={user.id} context={{ ...context, label: `${user.username}: reposts` }} />
+                )}
+                {tab === 'likes' && (
+                    <UserLikes userId={user.id} context={{ ...context, label: `${user.username}: likes` }} />
+                )}
+            </div>
 
             {related.data && related.data.length > 0 && (
-                <Section title="Fans also like">
-                    <Shelf>
-                        {related.data.map((r) => (
-                            <UserCard key={r.id} user={r} />
-                        ))}
-                    </Shelf>
-                </Section>
+                <ShelfSection title="Fans also like">
+                    {related.data.map((r) => (
+                        <UserCard key={r.id} user={r} />
+                    ))}
+                </ShelfSection>
             )}
-        </div>
+        </Page>
     );
 }
 
@@ -477,9 +505,9 @@ function UserSets({ userId, albums }: { userId: number; albums: boolean }) {
         [userId, albums],
     );
     if (list.error && !list.items.length) return <ErrorState error={list.error} retry={list.reload} />;
-    if (!list.loading && !list.items.length) return <p class="muted">Nothing here yet.</p>;
+    if (!list.loading && !list.items.length) return <Quiet>Nothing here yet.</Quiet>;
     return (
-        <>
+        <div class="flex flex-col gap-y-6">
             <CardGrid>
                 {list.items.map((p) => (
                     <PlaylistCard key={p.id} playlist={p} />
@@ -487,11 +515,13 @@ function UserSets({ userId, albums }: { userId: number; albums: boolean }) {
             </CardGrid>
             {list.loading && <SkeletonCards />}
             {list.hasMore && !list.loading && (
-                <button type="button" class="btn load-more" onClick={list.more}>
-                    Show more
-                </button>
+                <div class="flex justify-center">
+                    <Button variant="secondary" onClick={list.more}>
+                        Show more
+                    </Button>
+                </div>
             )}
-        </>
+        </div>
     );
 }
 
@@ -501,12 +531,12 @@ function UserReposts({ userId, context }: { userId: number; context: ReturnType<
         [userId],
         (x) => x.track ?? null,
     );
-    if (!list.loading && !list.items.length) return <p class="muted">No reposts yet.</p>;
+    if (!list.loading && !list.items.length) return <Quiet>No reposts yet.</Quiet>;
     return (
-        <>
+        <div class="flex flex-col gap-y-3">
             <TrackList tracks={list.items} context={context} onEnd={list.hasMore ? list.more : undefined} />
             {list.loading && <SkeletonRows count={list.items.length ? 3 : 8} />}
-        </>
+        </div>
     );
 }
 
@@ -516,11 +546,11 @@ function UserLikes({ userId, context }: { userId: number; context: ReturnType<ty
         [userId],
         (x) => x.track ?? null,
     );
-    if (!list.loading && !list.items.length) return <p class="muted">No likes to show.</p>;
+    if (!list.loading && !list.items.length) return <Quiet>No likes to show.</Quiet>;
     return (
-        <>
+        <div class="flex flex-col gap-y-3">
             <TrackList tracks={list.items} context={context} onEnd={list.hasMore ? list.more : undefined} />
             {list.loading && <SkeletonRows count={list.items.length ? 3 : 8} />}
-        </>
+        </div>
     );
 }

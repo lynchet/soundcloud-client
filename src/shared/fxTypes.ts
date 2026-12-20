@@ -15,7 +15,7 @@ export interface FxState {
     reverbPreDelay: number;
     /** Reverb tone, 0 (dark) – 1 (bright) */
     reverbTone: number;
-    /** Band gains are in dB, ±24 */
+    /** Band gains are in dB, ±12 */
     bass: number;
     bassFreq: number;
     low: number;
@@ -65,7 +65,8 @@ export const FX_DEFAULTS: FxState = {
     outputGain: 0,
 };
 
-const GAIN: [number, number] = [-24, 24];
+/** The usual range for a music equalizer; past it a boost only feeds the limiter. */
+const GAIN: [number, number] = [-12, 12];
 const Q: [number, number] = [0.3, 8];
 
 export const FX_RANGES: Record<keyof Omit<FxState, 'enabled' | 'pitchFollowsSpeed'>, [number, number]> = {

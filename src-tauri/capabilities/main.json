@@ -1,0 +1,13 @@
+{
+    "$schema": "../gen/schemas/desktop-schema.json",
+    "identifier": "main",
+    "description": "The app's own interface",
+    "windows": ["main"],
+    "permissions": [
+        "core:event:default",
+        "core:window:allow-start-dragging",
+        "allow-native-invoke",
+        "allow-native-send",
+        "allow-sep-start"
+    ]
+}

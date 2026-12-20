@@ -68,6 +68,22 @@ export function goForward(): void {
     route.value = next.route;
 }
 
+/** Steps back past every page of one kind, so leaving Settings returns to where you were before it. */
+export function backOutOf(name: RouteName): void {
+    const stack = back.value;
+    let i = stack.length - 1;
+    while (i >= 0 && stack[i].route.name === name) i--;
+    if (i < 0) {
+        navigate({ name: 'home' });
+        return;
+    }
+    const target = stack[i];
+    back.value = stack.slice(0, i);
+    forward.value = [];
+    restoreScroll.value = target.scroll;
+    route.value = target.route;
+}
+
 export const routeKey = computed(() => `${route.value.name}:${JSON.stringify(route.value.params ?? {})}`);
 
 // shorthand builders keep call sites readable

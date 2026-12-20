@@ -1,166 +1,163 @@
+import { effect } from '@preact/signals';
+import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { player } from '../player/player';
 import { likedTracks, rightPanel, saveSetting, togglePanel, toggleTrackLike } from '../state';
 import { fxState, isFxNeutral } from '../fx';
-import * as api from '../sc/api';
 import { navigate, to } from '../router';
 import type { SCTrack } from '../sc/types';
 import { artistName, clamp, duration, trackArt } from '../util';
 import { openMenu, trackMenu } from '../actions';
-import { Artwork, Clickable, IconButton } from './common';
+import { Artwork, Clickable } from './common';
 import { Icon } from './Icon';
+import { Button, cn, IconButton, Spinner } from './orbit';
 
-const SOURCE_BARS = 360;
-
-/** Waveform seek bar: SoundCloud's own waveform data, played part drawn bright. */
-function Waveform() {
-    const canvas = useRef<HTMLCanvasElement>(null);
-    const [samples, setSamples] = useState<number[] | null>(null);
-    const [hover, setHover] = useState<number | null>(null);
+/**
+ * Seek bar: one thin rounded rail that fills as the song plays; a knob appears on hover.
+ * Drag or click to seek, arrow keys step 5 s. While playing (or dragging) the fill follows
+ * through a CSS variable, so playing never re-renders the component; paused, it is painted
+ * once per change and nothing runs.
+ */
+function SeekBar() {
+    const bar = useRef<HTMLDivElement>(null);
+    const drag = useRef<number | null>(null);
+    const kick = useRef<() => void>(() => {});
+    const [dragMs, setDragMs] = useState<number | null>(null);
     const track = player.current.value;
     const durationMs = player.durationMs.value;
-    const dragging = useRef(false);
 
     useEffect(() => {
-        setSamples(null);
-        if (!track) return;
-        if (track.local) {
-            setSamples(normalize(track.local.peaks));
-            return;
-        }
-        let alive = true;
-        api.waveform(track.waveform_url, SOURCE_BARS).then((s) => alive && setSamples(s && normalize(s)));
-        return () => {
-            alive = false;
-        };
-    }, [track?.id]);
-
-    useEffect(() => {
-        const c = canvas.current;
-        if (!c) return;
-        const g = c.getContext('2d')!;
+        const el = bar.current;
+        if (!el) return;
         let raf = 0;
-        let lastKey = '';
-        const draw = () => {
-            raf = requestAnimationFrame(draw);
-            const dpr = devicePixelRatio;
-            const w = c.clientWidth;
-            const h = c.clientHeight;
-            if (!w) return;
-            const pos =
-                dragging.current && hover !== null ? hover : player.audio.currentTime * 1000 || player.position.value;
+        let last = -1;
+        // The fill moves in steps of half a device pixel of the rail, the least the eye can see.
+        // A three-minute song moves it a couple of pixels a second, and every change costs the
+        // window a new frame, so most frames now change nothing.
+        let steps = 1;
+        const measure = () => (steps = Math.max(1, el.clientWidth * (window.devicePixelRatio || 1) * 2));
+        const ro = new ResizeObserver(measure);
+        ro.observe(el);
+        measure();
+        const frame = () => {
+            raf = 0;
             const total = player.durationMs.value || 1;
-            const progress = clamp(pos / total, 0, 1);
-            const key = `${w}|${h}|${progress.toFixed(4)}|${samples ? 1 : 0}|${hover}`;
-            if (key === lastKey) return;
-            lastKey = key;
-            if (c.width !== Math.round(w * dpr)) {
-                c.width = Math.round(w * dpr);
-                c.height = Math.round(h * dpr);
+            const pos = drag.current ?? (player.audio.currentTime * 1000 || player.position.value);
+            const p = Math.round(clamp(pos / total, 0, 1) * steps) / steps;
+            if (p !== last) {
+                last = p;
+                el.style.setProperty('--progress', String(p));
             }
-            g.setTransform(dpr, 0, 0, dpr, 0, 0);
-            g.clearRect(0, 0, w, h);
-            const css = getComputedStyle(c);
-            const played = css.getPropertyValue('--wf-played').trim() || '#fff';
-            const rest = css.getPropertyValue('--wf-rest').trim() || 'rgba(255,255,255,0.25)';
-            const hoverColor = css.getPropertyValue('--wf-hover').trim() || 'rgba(255,255,255,0.5)';
-            // chunky bars sized to the width, regrouped from the fine source data
-            const pitch = 4.5;
-            const n = samples ? Math.max(40, Math.min(samples.length, Math.floor(w / pitch))) : 0;
-            if (!n) {
-                // no waveform: a slim rounded progress track
-                const y = h / 2 - 2;
-                g.fillStyle = rest;
-                g.beginPath();
-                g.roundRect(0, y, w, 4, 2);
-                g.fill();
-                if (progress > 0) {
-                    g.fillStyle = played;
-                    g.beginPath();
-                    g.roundRect(0, y, Math.max(4, w * progress), 4, 2);
-                    g.fill();
-                }
-                return;
-            }
-            const gap = 1.75;
-            const bw = Math.max(1, (w - gap * (n - 1)) / n);
-            const hoverP = hover !== null ? clamp(hover / total, 0, 1) : -1;
-            const src = samples!;
-            const step = src.length / n;
-            for (let i = 0; i < n; i++) {
-                const x = i * (bw + gap);
-                let peak = 0;
-                for (let j = Math.floor(i * step); j < Math.floor((i + 1) * step); j++)
-                    peak = Math.max(peak, src[j] ?? 0);
-                const amp = Math.max(0.1, peak);
-                const bh = Math.max(2, amp * (h - 2));
-                const p = (i + 0.5) / n;
-                g.fillStyle = p <= progress ? played : hoverP >= 0 && p <= hoverP ? hoverColor : rest;
-                g.beginPath();
-                g.roundRect(x, (h - bh) / 2, bw, bh, Math.min(bw / 2, 1.5));
-                g.fill();
-            }
+            if (player.playing.value || drag.current !== null) raf = requestAnimationFrame(frame);
         };
-        raf = requestAnimationFrame(draw);
-        return () => cancelAnimationFrame(raf);
-    }, [samples, hover]);
+        const start = () => {
+            if (!raf) raf = requestAnimationFrame(frame);
+        };
+        kick.current = start;
+        // playing, a seek or a new track paints again; paused and untouched, nothing runs
+        const unwatch = effect(() => {
+            void player.playing.value;
+            void player.position.value;
+            void player.durationMs.value;
+            start();
+        });
+        return () => {
+            cancelAnimationFrame(raf);
+            unwatch();
+            ro.disconnect();
+            kick.current = () => {};
+        };
+    }, []);
 
     const posFrom = (e: PointerEvent) => {
-        const r = canvas.current!.getBoundingClientRect();
+        const r = bar.current!.getBoundingClientRect();
         return clamp((e.clientX - r.left) / r.width, 0, 1) * (player.durationMs.value || 0);
     };
+    const move = (ms: number) => {
+        drag.current = ms;
+        setDragMs(ms);
+        kick.current();
+    };
+    const dragging = dragMs !== null;
 
     return (
-        <div class="waveform">
-            <span class="wf-time">{duration(hover ?? player.position.value)}</span>
-            <div class="wf-track">
-                <canvas
-                    ref={canvas}
-                    onPointerDown={(e) => {
-                        if (!track) return;
-                        dragging.current = true;
-                        (e.target as HTMLElement).setPointerCapture(e.pointerId);
-                        setHover(posFrom(e as unknown as PointerEvent));
-                    }}
-                    onPointerMove={(e) => setHover(posFrom(e as unknown as PointerEvent))}
-                    onPointerUp={(e) => {
-                        if (dragging.current) player.seek(posFrom(e as unknown as PointerEvent));
-                        dragging.current = false;
-                    }}
-                    onPointerLeave={() => !dragging.current && setHover(null)}
+        <div class="flex w-full max-w-[640px] items-center gap-x-3">
+            <span class="w-10 shrink-0 text-right text-xs text-gray-500 tabular-nums dark:text-polar-300">
+                {duration(dragMs ?? player.position.value)}
+            </span>
+            <div
+                ref={bar}
+                class={cn(
+                    'group relative flex h-4 flex-1 items-center',
+                    track ? 'cursor-pointer' : 'pointer-events-none',
+                )}
+                style={{ '--progress': '0' }}
+                role="slider"
+                tabIndex={track ? 0 : -1}
+                aria-label="Seek"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(durationMs / 1000)}
+                aria-valuenow={Math.round(player.position.value / 1000)}
+                aria-valuetext={duration(player.position.value)}
+                onPointerDown={(e) => {
+                    if (!track || e.button !== 0) return;
+                    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                    move(posFrom(e as unknown as PointerEvent));
+                }}
+                onPointerMove={(e) => drag.current !== null && move(posFrom(e as unknown as PointerEvent))}
+                onPointerUp={(e) => {
+                    if (drag.current === null) return;
+                    player.seek(posFrom(e as unknown as PointerEvent));
+                    drag.current = null;
+                    setDragMs(null);
+                }}
+                onPointerCancel={() => {
+                    drag.current = null;
+                    setDragMs(null);
+                }}
+                onKeyDown={(e) => {
+                    if (!track || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const now = player.audio.currentTime * 1000 || player.position.value;
+                    player.seek(clamp(now + (e.key === 'ArrowRight' ? 5000 : -5000), 0, durationMs));
+                }}
+            >
+                <div class="relative h-1 w-full overflow-hidden rounded-full bg-gray-200 dark:bg-polar-700 dark:shadow-[0_0_0_2px_rgb(0_0_0/0.55)]">
+                    <div
+                        class="absolute inset-y-0 left-0 rounded-full bg-black dark:bg-white"
+                        style={{ width: 'calc(var(--progress) * 100%)' }}
+                    />
+                </div>
+                <div
+                    class={cn(
+                        'absolute top-1/2 size-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-black shadow-md transition-[scale] duration-100 dark:bg-white',
+                        dragging ? 'scale-100' : 'scale-0 group-hover:scale-100 group-focus-visible:scale-100',
+                    )}
+                    style={{ left: 'calc(var(--progress) * 100%)' }}
                 />
             </div>
-            <span class="wf-time end">{duration(durationMs)}</span>
+            <span class="w-10 shrink-0 text-xs text-gray-500 tabular-nums dark:text-polar-300">
+                {duration(durationMs)}
+            </span>
         </div>
     );
-}
-
-/** Stretch each track's own range so quiet intros and drops stay visible. */
-function normalize(samples: number[]): number[] {
-    let lo = Infinity;
-    let hi = 0;
-    for (const v of samples) {
-        lo = Math.min(lo, v);
-        hi = Math.max(hi, v);
-    }
-    const span = hi - lo || 1;
-    return samples.map((v) => Math.pow((v - lo) / span, 1.35));
 }
 
 function Volume() {
     const v = player.muted.value ? 0 : player.volume.value;
     const icon = v === 0 ? 'mute' : v < 0.5 ? 'volumeLow' : 'volume';
     return (
-        <div class="volume">
-            <IconButton icon={icon} label={v === 0 ? 'Unmute' : 'Mute'} onClick={() => player.toggleMute()} size="sm" />
+        <div class="flex items-center gap-x-1">
+            <IconButton icon={icon} label={v === 0 ? 'Unmute' : 'Mute'} onClick={() => player.toggleMute()} />
             <input
                 type="range"
-                class="slider"
+                class="range w-24"
                 min={0}
                 max={1}
                 step={0.01}
                 value={v}
-                style={{ '--fill': `${v * 100}%` }}
+                style={{ '--from': '0%', '--to': `${v * 100}%` }}
                 onInput={(e) => player.setVolume(Number((e.target as HTMLInputElement).value))}
                 onChange={(e) => saveSetting('volume', Number((e.target as HTMLInputElement).value))}
                 onWheel={(e) => {
@@ -170,6 +167,18 @@ function Volume() {
                 aria-label="Volume"
             />
         </div>
+    );
+}
+
+/** A control that can be switched on: the icon brightens and a blue dot sits under it. */
+function Toggle({ on, children }: { on: boolean; children: ComponentChildren }) {
+    return (
+        <span class="relative flex">
+            {children}
+            {on && (
+                <span class="pointer-events-none absolute -bottom-0.5 left-1/2 size-1 -translate-x-1/2 rounded-full bg-blue-500" />
+            )}
+        </span>
     );
 }
 
@@ -185,87 +194,128 @@ export function PlayerBar() {
     const liked = t ? likedTracks.value.has(t.id) : false;
     const repeat = player.repeat.value;
     const fxOn = !isFxNeutral(fxState.value);
+    const panel = rightPanel.value;
+    // In the dark theme the glow shines up behind the bar. Text and icons get a dark halo (several
+    // tight shadows stacked, since one soft shadow of a thin stroke is mostly transparent), which
+    // clears the dots right behind them and leaves the light around them.
     return (
-        <footer class={`player ${t ? '' : 'empty'}`}>
-            <div class="pl-now">
+        <footer class="relative z-1 grid h-[76px] shrink-0 grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_minmax(0,1fr)] items-center gap-x-6 px-4 dark:[text-shadow:0_0_1px_#000,0_0_2px_#000,0_0_3px_#000,0_0_5px_#000,0_0_8px_rgb(0_0_0/0.8)]">
+            <div class="flex min-w-0 items-center gap-x-3">
                 {t ? (
                     <>
-                        <button type="button" class="pl-art" onClick={() => openNow(t)} aria-label="Open track">
-                            <Artwork src={trackArt(t, 't120x120')} eager />
+                        <button
+                            type="button"
+                            class="shrink-0 cursor-pointer rounded-md"
+                            onClick={() => openNow(t)}
+                            aria-label="Open track"
+                        >
+                            <Artwork src={trackArt(t, 't120x120')} eager class="size-12" />
                         </button>
-                        <div class="pl-meta">
-                            <Clickable class="pl-title" onClick={() => openNow(t)} title={t.title}>
+                        <div class="flex min-w-0 flex-col gap-y-0.5">
+                            <Clickable
+                                class="truncate text-sm text-black dark:text-white"
+                                onClick={() => openNow(t)}
+                                title={t.title}
+                            >
                                 {t.title}
                             </Clickable>
-                            <Clickable class="pl-artist" onClick={() => t.user_id && to.user(t.user_id)}>
+                            <Clickable
+                                class="truncate text-xs text-gray-500 dark:text-polar-300"
+                                onClick={() => t.user_id && to.user(t.user_id)}
+                            >
                                 {artistName(t)}
                             </Clickable>
                         </div>
-                        {!t.local && (
+                        <div class="flex shrink-0 items-center dark:[filter:drop-shadow(0_0_1px_#000)_drop-shadow(0_0_2px_#000)_drop-shadow(0_0_4px_rgb(0_0_0/0.8))]">
+                            {!t.local && (
+                                <IconButton
+                                    icon={liked ? 'heartFill' : 'heart'}
+                                    label={liked ? 'Remove from likes' : 'Like'}
+                                    active={liked}
+                                    onClick={() => toggleTrackLike(t.id)}
+                                />
+                            )}
                             <IconButton
-                                icon={liked ? 'heartFill' : 'heart'}
-                                label={liked ? 'Remove from likes' : 'Like'}
-                                class={liked ? 'liked' : ''}
-                                onClick={() => toggleTrackLike(t.id)}
-                                size="sm"
+                                icon="more"
+                                label="More"
+                                onClick={(e) => openMenu(e, trackMenu(t), { side: 'top' })}
                             />
-                        )}
-                        <IconButton icon="more" label="More" size="sm" onClick={(e) => openMenu(e, trackMenu(t))} />
+                        </div>
                     </>
                 ) : (
-                    <div class="pl-idle">Pick something to play</div>
+                    <div class="flex items-center gap-x-3 text-sm text-gray-500 dark:text-polar-400">
+                        <div class="flex size-12 items-center justify-center rounded-md bg-gray-100 text-gray-400 dark:bg-polar-900 dark:text-polar-600 [&_svg]:size-5">
+                            <Icon name="wave" />
+                        </div>
+                        Pick something to play
+                    </div>
                 )}
             </div>
 
-            <div class="pl-center">
-                <div class="pl-controls">
+            <div class="flex min-w-0 flex-col items-center gap-y-1">
+                <div class="flex items-center gap-x-2 dark:[filter:drop-shadow(0_0_1px_#000)_drop-shadow(0_0_2px_#000)_drop-shadow(0_0_4px_rgb(0_0_0/0.8))]">
+                    <Toggle on={player.shuffle.value}>
+                        <IconButton
+                            icon="shuffle"
+                            label={player.shuffle.value ? 'Shuffle on' : 'Shuffle'}
+                            active={player.shuffle.value}
+                            onClick={() => player.toggleShuffle()}
+                        />
+                    </Toggle>
                     <IconButton
-                        icon="shuffle"
-                        label={player.shuffle.value ? 'Shuffle on' : 'Shuffle'}
-                        active={player.shuffle.value}
-                        onClick={() => player.toggleShuffle()}
-                        size="sm"
+                        icon="prev"
+                        label="Previous"
+                        onClick={() => player.prev()}
+                        disabled={!t}
+                        tone="strong"
                     />
-                    <IconButton icon="prev" label="Previous" onClick={() => player.prev()} disabled={!t} />
                     <button
                         type="button"
-                        class={`pl-play ${player.buffering.value && playing ? 'busy' : ''}`}
+                        class="relative flex size-9 cursor-pointer items-center justify-center rounded-full bg-black text-white transition-[opacity,scale] duration-100 hover:opacity-85 active:scale-95 disabled:pointer-events-none disabled:opacity-40 dark:bg-white dark:text-black [&_svg]:size-4"
                         aria-label={playing ? 'Pause' : 'Play'}
-                        title={playing ? 'Pause (Space)' : 'Play (Space)'}
+                        data-tip={playing ? 'Pause (Space)' : 'Play (Space)'}
                         disabled={!t}
                         onClick={() => player.toggle()}
                     >
-                        <Icon name={playing ? 'pause' : 'play'} />
+                        {player.buffering.value && playing ? (
+                            <Spinner class="size-4" />
+                        ) : (
+                            <Icon name={playing ? 'pause' : 'play'} filled class={playing ? '' : 'translate-x-px'} />
+                        )}
                     </button>
-                    <IconButton icon="next" label="Next" onClick={() => player.next()} disabled={!t} />
-                    <IconButton
-                        icon={repeat === 'one' ? 'repeatOne' : 'repeat'}
-                        label={repeat === 'off' ? 'Repeat' : repeat === 'all' ? 'Repeat all' : 'Repeat one'}
-                        active={repeat !== 'off'}
-                        onClick={() => player.cycleRepeat()}
-                        size="sm"
-                    />
+                    <IconButton icon="next" label="Next" onClick={() => player.next()} disabled={!t} tone="strong" />
+                    <Toggle on={repeat !== 'off'}>
+                        <IconButton
+                            icon={repeat === 'one' ? 'repeatOne' : 'repeat'}
+                            label={repeat === 'off' ? 'Repeat' : repeat === 'all' ? 'Repeat all' : 'Repeat one'}
+                            active={repeat !== 'off'}
+                            onClick={() => player.cycleRepeat()}
+                        />
+                    </Toggle>
                 </div>
-                <Waveform />
+                <SeekBar />
             </div>
 
-            <div class="pl-right">
-                <button
-                    type="button"
-                    class={`fx-pill ${fxOn ? 'on' : ''} ${rightPanel.value === 'effects' ? 'open' : ''}`}
-                    title="Speed, pitch, reverb and EQ (Ctrl+E)"
+            <div class="flex min-w-0 items-center justify-end gap-x-2 dark:[filter:drop-shadow(0_0_1px_#000)_drop-shadow(0_0_2px_#000)_drop-shadow(0_0_4px_rgb(0_0_0/0.8))]">
+                <Button
+                    variant={panel === 'effects' ? 'secondary' : 'ghost'}
+                    size="sm"
+                    class="gap-1.5 [&_svg]:size-3.5"
+                    data-tip="Speed, pitch, reverb and EQ (Ctrl E)"
                     onClick={() => togglePanel('effects')}
                 >
                     <Icon name="fx" />
                     Effects
-                </button>
-                <IconButton
-                    icon="queue"
-                    label="Queue (Ctrl+J)"
-                    active={rightPanel.value === 'queue'}
-                    onClick={() => togglePanel('queue')}
-                    size="sm"
-                />
+                    {fxOn && <span class="size-1.5 rounded-full bg-blue-500" />}
+                </Button>
+                <Toggle on={panel === 'queue'}>
+                    <IconButton
+                        icon="queue"
+                        label="Queue (Ctrl J)"
+                        active={panel === 'queue'}
+                        onClick={() => togglePanel('queue')}
+                    />
+                </Toggle>
                 <Volume />
             </div>
         </footer>

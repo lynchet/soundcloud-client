@@ -8,15 +8,17 @@ import { to } from '../router';
 import { artistName, compact, duration, timeAgo, trackArt } from '../util';
 import { Artwork, Clickable } from './common';
 import { Icon } from './Icon';
+import { cn } from './orbit';
 
 export interface RowMeta {
-    /** optional line under the artist, e.g. "Reposted by X · 2d ago" */
+    /** optional line under the artist, e.g. "reposted by X" */
     note?: string;
-    /** right-hand detail instead of plays, e.g. "added 3d ago" */
+    /** right-hand detail instead of plays, e.g. "3d ago" */
     detail?: string;
 }
 
-const ROW_H = 58;
+/** Row height, hairline included; the virtual window is computed from it. */
+const ROW_H = 56;
 
 /** Local instrumentals open the original track; everything else opens itself. */
 export function openTrack(track: SCTrack): void {
@@ -24,7 +26,7 @@ export function openTrack(track: SCTrack): void {
     if (track.local.sourceTrackId) to.track(track.local.sourceTrackId);
 }
 
-function Bars() {
+export function Bars() {
     return (
         <span class="eq-bars" aria-hidden="true">
             <i />
@@ -33,6 +35,9 @@ function Bars() {
         </span>
     );
 }
+
+const ROW_BUTTON =
+    'flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-[background-color,color,opacity] hover:bg-gray-200 dark:hover:bg-polar-700 [&_svg]:size-4';
 
 const TrackRow = memo(function TrackRow({
     track,
@@ -54,48 +59,89 @@ const TrackRow = memo(function TrackRow({
     onPlay: (track: SCTrack) => void;
 }) {
     const blocked = track.policy === 'BLOCK';
+    const live = active && playing;
+    const detail = meta?.detail ?? (track.playback_count ? `${compact(track.playback_count)} plays` : '');
     return (
         <div
-            class={`track-row ${active ? 'active' : ''} ${blocked ? 'blocked' : ''}`}
+            class={cn(
+                'group flex h-14 items-center gap-x-4 rounded-lg px-2 transition-colors',
+                active ? 'bg-gray-50 dark:bg-polar-800' : 'hover:bg-gray-50 dark:hover:bg-polar-800',
+                blocked && 'opacity-50',
+            )}
             onDblClick={() => onPlay(track)}
             onContextMenu={(e) => openMenu(e as unknown as MouseEvent, trackMenu(track))}
         >
-            <div class="tr-lead">
-                {showIndex && <span class="tr-index">{active && playing ? <Bars /> : index + 1}</span>}
-                <button
-                    type="button"
-                    class="tr-play"
-                    aria-label={active && playing ? 'Pause' : 'Play'}
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onPlay(track);
-                    }}
+            {showIndex && (
+                <div class="flex w-6 shrink-0 justify-center text-xs text-gray-400 tabular-nums dark:text-polar-500">
+                    {live ? <Bars /> : index + 1}
+                </div>
+            )}
+            <button
+                type="button"
+                class="relative size-10 shrink-0 cursor-pointer rounded-md"
+                aria-label={live ? 'Pause' : 'Play'}
+                onClick={(e) => {
+                    e.stopPropagation();
+                    onPlay(track);
+                }}
+            >
+                <Artwork src={trackArt(track, 't67x67')} class="size-10" />
+                <span
+                    class={cn(
+                        'absolute inset-0 flex items-center justify-center rounded-md bg-black/55 text-white transition-opacity [&_svg]:size-4',
+                        live && !showIndex ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                    )}
                 >
-                    <Icon name={active && playing ? 'pause' : 'play'} />
-                </button>
-            </div>
-            <Artwork src={trackArt(track, 't67x67')} class="tr-art" />
-            <div class="tr-main">
-                <Clickable class="tr-title" onClick={() => openTrack(track)} title={track.title}>
+                    {live && !showIndex ? (
+                        <>
+                            <span class="group-hover:hidden">
+                                <Bars />
+                            </span>
+                            <span class="hidden group-hover:flex">
+                                <Icon name="pause" filled />
+                            </span>
+                        </>
+                    ) : (
+                        <Icon name={live ? 'pause' : 'play'} filled />
+                    )}
+                </span>
+            </button>
+            <div class="flex min-w-0 flex-1 flex-col gap-y-0.5">
+                <Clickable
+                    class="truncate text-sm text-black dark:text-white"
+                    onClick={() => openTrack(track)}
+                    title={track.title}
+                >
                     {track.title}
                 </Clickable>
-                <div class="tr-sub">
-                    <Clickable onClick={() => track.user_id && to.user(track.user_id)}>{artistName(track)}</Clickable>
-                    {meta?.note && <span class="tr-note"> · {meta.note}</span>}
-                    {track.policy === 'SNIP' && <span class="badge">Preview</span>}
+                <div class="flex min-w-0 items-center gap-x-1.5 text-xs text-gray-500 dark:text-polar-400">
+                    <Clickable class="truncate" onClick={() => track.user_id && to.user(track.user_id)}>
+                        {artistName(track)}
+                    </Clickable>
+                    {meta?.note && <span class="truncate">· {meta.note}</span>}
+                    {track.policy === 'SNIP' && (
+                        <span class="shrink-0 rounded-full bg-gray-100 px-1.5 py-px text-[9px] text-gray-600 dark:bg-polar-700 dark:text-polar-300">
+                            Preview
+                        </span>
+                    )}
                 </div>
             </div>
-            <div class="tr-detail">
-                {meta?.detail ?? (track.playback_count ? `${compact(track.playback_count)} plays` : '')}
+            <div class="hidden w-24 shrink-0 truncate text-right text-xs text-gray-500 @xl:block dark:text-polar-400">
+                {detail}
             </div>
             {track.local ? (
-                <span class="tr-like" aria-hidden="true" />
+                <span class="size-8 shrink-0" aria-hidden="true" />
             ) : (
                 <button
                     type="button"
-                    class={`tr-like ${liked ? 'on' : ''}`}
+                    class={cn(
+                        ROW_BUTTON,
+                        liked
+                            ? 'text-black dark:text-white'
+                            : 'text-gray-400 opacity-0 group-hover:opacity-100 hover:text-black dark:text-polar-500 dark:hover:text-white',
+                    )}
                     aria-label={liked ? 'Remove from likes' : 'Like'}
-                    title={liked ? 'Remove from likes' : 'Like'}
+                    data-tip={liked ? 'Remove from likes' : 'Like'}
                     onClick={(e) => {
                         e.stopPropagation();
                         toggleTrackLike(track.id);
@@ -104,11 +150,17 @@ const TrackRow = memo(function TrackRow({
                     <Icon name={liked ? 'heartFill' : 'heart'} />
                 </button>
             )}
-            <div class="tr-time">{duration(track.full_duration ?? track.duration)}</div>
+            <div class="w-10 shrink-0 text-right text-xs text-gray-500 tabular-nums dark:text-polar-400">
+                {duration(track.full_duration ?? track.duration)}
+            </div>
             <button
                 type="button"
-                class="tr-more"
+                class={cn(
+                    ROW_BUTTON,
+                    'text-gray-400 opacity-0 group-hover:opacity-100 hover:text-black dark:text-polar-500 dark:hover:text-white',
+                )}
                 aria-label="More"
+                data-tip="More"
                 onClick={(e) => openMenu(e as unknown as MouseEvent, trackMenu(track))}
             >
                 <Icon name="more" />
@@ -118,8 +170,8 @@ const TrackRow = memo(function TrackRow({
 });
 
 /**
- * Track list that only renders the rows near the viewport once it gets long; the main
- * scroller is shared, so the window is computed from the list's offset inside it.
+ * Tracks as plain rows that light up under the pointer. Long lists only render the rows near the viewport; the
+ * main scroller is shared, so the window is computed from the list's offset inside it.
  */
 export function TrackList({
     tracks,
@@ -180,16 +232,20 @@ export function TrackList({
         return () => io.disconnect();
     }, [virtual, tracks.length, onEnd]);
 
+    if (!tracks.length) return null;
     const play = (t: SCTrack) => player.playTrack(t, context, tracks);
     const [start, end] = virtual ? range : [0, tracks.length];
 
     return (
         <div
             ref={host}
-            class="track-list"
-            style={virtual ? { height: `${tracks.length * ROW_H}px`, position: 'relative' } : undefined}
+            class="@container -mx-2 flex flex-col"
+            style={
+                virtual
+                    ? { paddingTop: `${start * ROW_H}px`, paddingBottom: `${(tracks.length - end) * ROW_H}px` }
+                    : undefined
+            }
         >
-            {virtual && <div style={{ height: `${start * ROW_H}px` }} />}
             {tracks.slice(start, end).map((t, i) => (
                 <TrackRow
                     key={`${t.id}-${start + i}`}

@@ -1,0 +1,36 @@
+{
+    "$schema": "https://schema.tauri.app/config/2",
+    "productName": "SoundCloud Client",
+    "version": "3.0.0",
+    "identifier": "com.soundcloud-client.desktop",
+    "build": {
+        "frontendDist": "../tsc/app",
+        "beforeBuildCommand": "node scripts/build-app.mjs",
+        "devUrl": "http://localhost:1420"
+    },
+    "app": {
+        "withGlobalTauri": false,
+        "windows": [],
+        "security": {
+            "csp": "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: blob: http://local.localhost; connect-src 'self' https: blob: ipc: http://ipc.localhost http://local.localhost"
+        }
+    },
+    "bundle": {
+        "active": true,
+        "targets": ["nsis"],
+        "icon": ["icons/icon.ico"],
+        "resources": {
+            "../assets/icons": "assets/icons",
+            "gen/redist/DirectML.dll": "DirectML.dll",
+            "gen/redist/msvcp140.dll": "msvcp140.dll",
+            "gen/redist/msvcp140_1.dll": "msvcp140_1.dll",
+            "gen/redist/vcruntime140.dll": "vcruntime140.dll",
+            "gen/redist/vcruntime140_1.dll": "vcruntime140_1.dll"
+        },
+        "windows": {
+            "nsis": {
+                "installMode": "currentUser"
+            }
+        }
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "sc-integrations"
+version = "0.1.0"
+edition = "2021"
+description = "Discord Rich Presence, Last.fm scrobbling and webhooks for the SoundCloud client"
+publish = false
+
+[lib]
+name = "sc_integrations"
+path = "src/lib.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+md-5 = "0.11"
+url = "2"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"

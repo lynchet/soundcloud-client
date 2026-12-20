@@ -78,6 +78,7 @@ const store = new Store({
         autoplay: true,
         volume: 0.8,
         audioQuality: 'high',
+        normalize: 'loud',
         startPage: 'home',
         accounts: [{ id: 'default', name: 'Main Account' }],
         currentAccountId: 'default',
@@ -361,6 +362,7 @@ const SETTINGS_SCHEMA: Record<string, SettingType> = {
     autoplay: 'boolean',
     volume: 'number',
     audioQuality: 'string',
+    normalize: 'string',
     trackParserEnabled: 'boolean',
     discordRichPresence: 'boolean',
     displayWhenIdling: 'boolean',
@@ -386,6 +388,7 @@ const ENUMS: Record<string, string[]> = {
     closeAction: ['ask', 'tray', 'quit'],
     rightPanel: ['none', 'queue', 'effects'],
     audioQuality: ['high', 'low'],
+    normalize: ['off', 'quiet', 'normal', 'loud'],
     startPage: ['home', 'feed', 'library', 'likes', 'history'],
 };
 
