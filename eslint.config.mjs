@@ -33,8 +33,6 @@ export default defineConfig([
         },
 
         rules: {
-            // electron-store and friends are CommonJS; the codebase uses require() for them
-            '@typescript-eslint/no-require-imports': 'off',
             'no-empty': ['error', { allowEmptyCatch: true }],
         },
     },

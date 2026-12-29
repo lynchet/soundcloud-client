@@ -7,7 +7,7 @@
 A SoundCloud app for Windows, written in Rust, with its own interface: instrumentals made on your PC, slowed / reverb /
 pitch / EQ effects, a dotted glow that moves with the music, Discord Rich Presence and Last.fm scrobbling.
 
-[Download for Windows](https://github.com/lynchet/soundcloud-client/releases/latest)
+[Download for Windows](../../releases/latest)
 
 </div>
 
@@ -126,9 +126,9 @@ the music is paused or the window is hidden, and can be turned off in Settings â
 
 ## Install
 
-Download the `_x64-setup.exe` installer (19 MB) from [Releases](https://github.com/lynchet/soundcloud-client/releases)
-and run it. It installs for your Windows user only, no administrator rights needed. The installer isn't code-signed, so
-Windows SmartScreen may warn you about it: click **More info**, then **Run anyway**.
+Download the `_x64-setup.exe` installer (19 MB) from [Releases](../../releases) and run it. It installs for your Windows
+user only, no administrator rights needed. The installer isn't code-signed, so Windows SmartScreen may warn you about
+it: click **More info**, then **Run anyway**.
 
 The app runs on WebView2, which Windows 10 and 11 already have; the installer fetches it if it's missing. Rich Presence
 needs the Discord desktop app running on the same PC.
@@ -198,7 +198,7 @@ src/app/                 the interface (Preact + signals), drawn by WebView2
   ui/Glow.tsx            the dotted glow (WebGL)
 ```
 
-The 2.x Electron app (`src/main.ts`, `src/services/`, `src/preload/`) is still in the repository for now.
+The 2.x Electron app lives on the [`v2.0.0` tag](https://github.com/lynchet/soundcloud-client/tree/v2.0.0).
 
 ## Credits and license
 
